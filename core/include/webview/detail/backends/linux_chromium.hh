@@ -476,9 +476,7 @@ private:
     view_handler_t handler;
     std::shared_ptr<chromium_view> view;
     std::chrono::steady_clock::time_point deadline;
-    xcb_window_t window;
-    bool is_withdrawing;
-    std::chrono::steady_clock::time_point withdraw_deadline;
+    std::unique_ptr<chromium::x11_takeover> takeover;
   };
 
   // Time limit for commands that we have to wait for.
@@ -684,8 +682,9 @@ private:
       }
       g_usleep(2000);
     }
-    if (!take_from_window_manager(window, deadline)) {
-      return "Unable to take over the window";
+    chromium::x11_takeover takeover{window};
+    while (!takeover.advance(m_x11)) {
+      g_usleep(2000);
     }
     m_window.reset(new chromium::x11_main_window{
         m_x11,
@@ -711,28 +710,6 @@ private:
     // Receive events about windows opened by pages.
     m_cdp.send("Target.setDiscoverTargets", "{\"discover\":true}", {}, {});
     return {};
-  }
-
-  // The window manager must not control the window anymore when we put it inside
-  // of another one.
-  bool
-  take_from_window_manager(xcb_window_t window,
-                           std::chrono::steady_clock::time_point deadline) {
-    start_withdrawing(window);
-    while (!m_x11.is_withdrawn(window)) {
-      if (std::chrono::steady_clock::now() > deadline) {
-        return false;
-      }
-      g_usleep(2000);
-    }
-    return true;
-  }
-
-  void start_withdrawing(xcb_window_t window) {
-    const std::uint32_t override_redirect = 1;
-    xcb_change_window_attributes(m_x11.get(), window, XCB_CW_OVERRIDE_REDIRECT,
-                                 &override_redirect);
-    m_x11.withdraw(window);
   }
 
   noresult set_x11_window_size(int width, int height, webview_hint_t hints) {
@@ -828,34 +805,52 @@ private:
   }\n\
   function getDragArea(event) {\n\
     var path = event.composedPath();\n\
+    var element = null;\n\
     for (var i = 0; i < path.length; ++i) {\n\
       if (path[i].nodeType !== Node.ELEMENT_NODE) { continue; }\n\
       var style = getComputedStyle(path[i]);\n\
       var region = style.getPropertyValue('app-region') ||\n\
         style.getPropertyValue('-webkit-app-region');\n\
-      if (region === 'no-drag') { break; }\n\
-      if (region === 'drag') {\n\
-        var r = path[i].getBoundingClientRect();\n\
-        return [r.left, r.top, r.width, r.height].map(function(n) {\n\
-          return Math.round(n * devicePixelRatio);\n\
-        });\n\
-      }\n\
+      if (region === 'drag') { element = path[i]; }\n\
+      else if (region === 'no-drag' || element) { break; }\n\
     }\n\
-    return [0, 0, 0, 0];\n\
+    if (!element) { return [0, 0, 0, 0]; }\n\
+    var r = element.getBoundingClientRect();\n\
+    return [r.left, r.top, r.width, r.height].map(function(n) {\n\
+      return Math.round(n * devicePixelRatio);\n\
+    });\n\
   }\n\
   window.addEventListener('mousemove', function(event) {\n\
     if (!event.buttons) { send('drag', getDragArea(event)); }\n\
   }, { capture: true, passive: true });\n\
-  function sendPosition() {\n\
-    // Everything between the top of the window and the page, such as messages\n\
-    // from the browser. The size of the window isn't affected by zooming.\n\
-    var height = innerHeight * devicePixelRatio;\n\
+  // Returns the size of everything between the top of the window and the page,\n\
+  // such as messages from the browser.\n\
+  function getPageTop() {\n\
+    // The size of the window isn't affected by zooming.\n\
     var scale = innerWidth * devicePixelRatio / outerWidth;\n\
-    var top = Math.max(Math.round(outerHeight * scale - height), 0);\n\
-    send('page', [top, devicePixelRatio]);\n\
+    return Math.max(Math.round(outerHeight * scale -\n\
+      innerHeight * devicePixelRatio), 0);\n\
   }\n\
-  window.addEventListener('resize', sendPosition);\n\
-  window.addEventListener('DOMContentLoaded', sendPosition);\n\
+  // The browser doesn't update all sizes at the same time, and doesn't always\n\
+  // tell us, so only trust values that stay the same.\n\
+  var timer = 0, top = -1, count = 0;\n\
+  function checkPosition() {\n\
+    var value = getPageTop();\n\
+    count = value === top ? count + 1 : 0;\n\
+    top = value;\n\
+    if (count === 2) { send('page', [top, devicePixelRatio]); }\n\
+    if (count < 10) { timer = setTimeout(checkPosition, count < 2 ? 50 : 250); }\n\
+  }\n\
+  function updatePosition() {\n\
+    clearTimeout(timer);\n\
+    top = -1;\n\
+    checkPosition();\n\
+  }\n\
+  window.addEventListener('resize', updatePosition);\n\
+  window.addEventListener('DOMContentLoaded', updatePosition);\n\
+  window.addEventListener('mouseover', function(event) {\n\
+    if (!event.relatedTarget) { updatePosition(); }\n\
+  });\n\
 })()";
   }
 
@@ -953,12 +948,9 @@ private:
   /// Returns true when the view is ready.
   bool advance(pending_view &pending) {
     auto &view = *pending.view;
-    if (!pending.window) {
-      pending.window = m_x11.find_window(pending.secret);
-      if (pending.window) {
-        start_withdrawing(pending.window);
-        pending.withdraw_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{500};
+    if (!pending.takeover) {
+      if (auto window = m_x11.find_window(pending.secret)) {
+        pending.takeover.reset(new chromium::x11_takeover{window});
       }
       return false;
     }
@@ -966,12 +958,11 @@ private:
       check_ready(pending.view);
       return false;
     }
-    if ((!m_x11.is_withdrawn(pending.window) &&
-         std::chrono::steady_clock::now() < pending.withdraw_deadline)) {
+    if (!pending.takeover->advance(m_x11)) {
       return false;
     }
-    view.m_container.reset(
-        new chromium::x11_container{m_x11, m_window->window(), pending.window});
+    view.m_container.reset(new chromium::x11_container{
+        m_x11, m_window->window(), pending.takeover->window()});
     view.m_container->set_page_top(m_window->page_top());
     view.m_window = m_window.get();
     m_window->add_view(view.m_container.get());

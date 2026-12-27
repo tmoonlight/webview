@@ -51,6 +51,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -200,10 +201,10 @@ public:
     flush();
   }
 
-  /// Checks whether the window manager has forgotten about a window.
-  bool is_withdrawn(xcb_window_t window) {
+  /// Checks whether the window manager controls a window.
+  bool is_managed(xcb_window_t window) {
     auto state = get_property32(window, "WM_STATE");
-    return state.empty() || state[0] == 0;
+    return !state.empty() && state[0] != 0;
   }
 
   void move_resize(xcb_window_t window, int x, int y, int width,
@@ -240,6 +241,45 @@ private:
   xcb_connection_t *m_connection{};
   xcb_window_t m_root{};
   std::map<std::string, xcb_atom_t> m_atoms;
+};
+
+/// Makes the window manager forget about a browser window. That has to be done
+/// before we can put the window inside of another one.
+class x11_takeover {
+public:
+  explicit x11_takeover(xcb_window_t window) : m_window{window} {}
+
+  xcb_window_t window() const { return m_window; }
+
+  /// Must be called repeatedly until it returns true.
+  bool advance(x11_connection &x11) {
+    auto is_late = std::chrono::steady_clock::now() >= m_deadline;
+    auto is_managed = x11.is_managed(m_window);
+    if (m_is_withdrawing) {
+      return !is_managed || is_late;
+    }
+    // The window manager may know about the window but not be done with setting
+    // it up. If we interfered then both of us would fight over the window.
+    if (is_managed || is_late) {
+      const std::uint32_t override_redirect = 1;
+      xcb_change_window_attributes(
+          x11.get(), m_window, XCB_CW_OVERRIDE_REDIRECT, &override_redirect);
+      x11.withdraw(m_window);
+      m_is_withdrawing = true;
+      m_deadline = std::chrono::steady_clock::now() + patience();
+    }
+    return false;
+  }
+
+private:
+  static std::chrono::milliseconds patience() {
+    return std::chrono::milliseconds{1000};
+  }
+
+  xcb_window_t m_window;
+  bool m_is_withdrawing{};
+  std::chrono::steady_clock::time_point m_deadline{
+      std::chrono::steady_clock::now() + patience()};
 };
 
 /// Shows a browser window inside of the main window.
@@ -580,6 +620,12 @@ public:
                {static_cast<std::uint32_t>(::getpid())});
     set_values("WM_PROTOCOLS", XCB_ATOM_ATOM,
                {x11.atom("WM_DELETE_WINDOW"), x11.atom("WM_TAKE_FOCUS")});
+    // Tell the window manager to not give keyboard focus to the window itself,
+    // only to notify us ("globally active" in the ICCCM). Otherwise the browser
+    // would lose focus for a moment with every click, and close its menus.
+    constexpr const std::uint32_t has_input_hint = 1;
+    set_values("WM_HINTS", XCB_ATOM_WM_HINTS,
+               {has_input_hint, 0, 0, 0, 0, 0, 0, 0, 0});
     set_title(app_name);
     m_drop_relay.enable();
     if (frameless) {
@@ -1014,8 +1060,10 @@ private:
       // The browser asks the window manager for keyboard focus, but that only
       // works for windows that the window manager knows about.
       set_focus(container);
-      // Let the browser have the event.
-      xcb_allow_events(m_x11.get(), XCB_ALLOW_REPLAY_POINTER, event.time);
+      // Let the browser have the event. Don't use the time of the event because
+      // the window manager may have held it back for a while. The server would
+      // then ignore this request, and the pointer would be stuck.
+      xcb_allow_events(m_x11.get(), XCB_ALLOW_REPLAY_POINTER, XCB_CURRENT_TIME);
       m_x11.flush();
       return;
     }
