@@ -132,6 +132,13 @@ public:
     return false;
   }
 
+  /// Sets something else that needs attention while we wait. The function must
+  /// handle everything that is available. Pass a null pointer to remove it.
+  void set_other_source(int fd, std::function<void()> handler) {
+    m_other_fd = fd;
+    m_other_handler = std::move(handler);
+  }
+
   /// Handles messages until the predicate returns true.
   /// Returns false on timeout or when the connection is lost.
   bool wait_until(const std::function<bool()> &predicate,
@@ -143,8 +150,13 @@ public:
       if (!is_open() || remaining.count() <= 0) {
         return false;
       }
-      ::pollfd descriptor{m_fd, POLLIN, 0};
-      ::poll(&descriptor, 1, static_cast<int>(remaining.count()));
+      std::array<::pollfd, 2> descriptors{
+          {{m_fd, POLLIN, 0}, {m_other_fd, POLLIN, 0}}};
+      if (m_other_handler) {
+        m_other_handler();
+      }
+      ::poll(descriptors.data(), m_other_handler ? 2 : 1,
+             static_cast<int>(remaining.count()));
       receive();
     }
     return true;
@@ -225,6 +237,8 @@ private:
   }
 
   int m_fd{-1};
+  int m_other_fd{-1};
+  std::function<void()> m_other_handler;
   unsigned long m_last_id{};
   std::string m_received;
   size_t m_scanned_size{};

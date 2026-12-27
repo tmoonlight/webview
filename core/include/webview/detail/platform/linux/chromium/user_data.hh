@@ -35,6 +35,7 @@
 #include "locate.hh"
 
 #include <cerrno>
+#include <fstream>
 #include <string>
 
 #include <fcntl.h>
@@ -85,6 +86,30 @@ inline std::string get_user_data_root(const installation &browser,
     return {};
   }
   return data_home + "/" + app_name + "/webview/" + browser.name;
+}
+
+/// Turns off features that would show messages on top of the page: offers to
+/// translate it, to save passwords, and to fill in addresses and cards.
+///
+/// There are no reliable browser arguments for that. Settings that exist already
+/// aren't changed.
+inline bool create_preferences(const std::string &user_data_dir) {
+  auto profile = user_data_dir + "/Default";
+  auto path = profile + "/Preferences";
+  if (::access(path.c_str(), F_OK) == 0) {
+    return true;
+  }
+  if (!create_directories(profile)) {
+    return false;
+  }
+  std::ofstream file{path, std::ios::binary};
+  file << "{\"translate\":{\"enabled\":false},"
+          "\"credentials_enable_service\":false,"
+          "\"credentials_enable_autosignin\":false,"
+          "\"profile\":{\"password_manager_enabled\":false},"
+          "\"autofill\":{\"profile_enabled\":false,"
+          "\"credit_card_enabled\":false}}";
+  return static_cast<bool>(file.flush());
 }
 
 /// A user data directory that is reserved for one browser process.

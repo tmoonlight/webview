@@ -268,16 +268,123 @@ private:
       m_queued_event;
 };
 
+/// Gets hold of browser windows after they were created but before they are
+/// shown, so that the window manager never gets to know them.
+///
+/// Taking a window away from the window manager later is possible (see
+/// @ref x11_takeover) but it would be visible for a moment. Compositing window
+/// managers may also end up redirecting the output of the window, and then
+/// nothing is visible anymore.
+class x11_catcher {
+public:
+  explicit x11_catcher(x11_connection &x11) : m_x11(x11) {}
+
+  x11_catcher(const x11_catcher &) = delete;
+  x11_catcher &operator=(const x11_catcher &) = delete;
+  x11_catcher(x11_catcher &&) = delete;
+  x11_catcher &operator=(x11_catcher &&) = delete;
+
+  /// Starts looking for a window with a WM_CLASS that contains the text.
+  void add(const std::string &text) {
+    if (!m_holder) {
+      m_holder = xcb_generate_id(m_x11.get());
+      const std::uint32_t override_redirect = 1;
+      xcb_create_window(m_x11.get(), XCB_COPY_FROM_PARENT, m_holder,
+                        m_x11.root(), 0, 0, 1, 1, 0,
+                        XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT,
+                        XCB_CW_OVERRIDE_REDIRECT, &override_redirect);
+    }
+    m_windows[text] = XCB_WINDOW_NONE;
+    watch(XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY);
+  }
+
+  /// Returns the window, or zero if there is none (yet).
+  xcb_window_t find(const std::string &text) const {
+    auto found = m_windows.find(text);
+    return found == m_windows.end() ? 0 : found->second;
+  }
+
+  /// Must be called when the window was taken or isn't needed anymore.
+  void remove(const std::string &text) {
+    m_windows.erase(text);
+    if (m_windows.empty()) {
+      watch(XCB_EVENT_MASK_NO_EVENT);
+    }
+  }
+
+  void handle_event(const xcb_generic_event_t &event) {
+    switch (event.response_type & 0x7f) {
+    case XCB_CREATE_NOTIFY: {
+      const auto &e =
+          reinterpret_cast<const xcb_create_notify_event_t &>(event);
+      if (!m_windows.empty() && e.parent == m_x11.root() &&
+          !e.override_redirect) {
+        // WM_CLASS isn't necessarily set yet.
+        select(e.window, XCB_EVENT_MASK_PROPERTY_CHANGE);
+        check(e.window);
+      }
+      break;
+    }
+    case XCB_PROPERTY_NOTIFY: {
+      const auto &e =
+          reinterpret_cast<const xcb_property_notify_event_t &>(event);
+      if (!m_windows.empty() && e.atom == XCB_ATOM_WM_CLASS) {
+        check(e.window);
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+
+private:
+  void check(xcb_window_t window) {
+    auto name = m_x11.get_property(window, "WM_CLASS");
+    if (name.empty()) {
+      return;
+    }
+    for (auto &entry : m_windows) {
+      if (!entry.second &&
+          std::search(name.begin(), name.end(), entry.first.begin(),
+                      entry.first.end()) != name.end()) {
+        xcb_reparent_window(m_x11.get(), window, m_holder, 0, 0);
+        entry.second = window;
+        break;
+      }
+    }
+    select(window, XCB_EVENT_MASK_NO_EVENT);
+  }
+
+  void watch(std::uint32_t events) const { select(m_x11.root(), events); }
+
+  void select(xcb_window_t window, std::uint32_t events) const {
+    xcb_change_window_attributes(m_x11.get(), window, XCB_CW_EVENT_MASK,
+                                 &events);
+    m_x11.flush();
+  }
+
+  x11_connection &m_x11;
+  // Windows stay in here, invisibly, until they are put into a container.
+  xcb_window_t m_holder{};
+  std::map<std::string, xcb_window_t> m_windows;
+};
+
 /// Makes the window manager forget about a browser window. That has to be done
 /// before we can put the window inside of another one.
 class x11_takeover {
 public:
-  explicit x11_takeover(xcb_window_t window) : m_window{window} {}
+  /// @param is_managed Whether the window manager knows the window.
+  x11_takeover(xcb_window_t window, bool is_managed)
+      : m_window{window}, m_is_done{!is_managed} {}
 
   xcb_window_t window() const { return m_window; }
 
   /// Must be called repeatedly until it returns true.
   bool advance(x11_connection &x11) {
+    if (m_is_done) {
+      return true;
+    }
     auto is_late = std::chrono::steady_clock::now() >= m_deadline;
     auto is_managed = x11.is_managed(m_window);
     if (m_is_withdrawing) {
@@ -302,6 +409,7 @@ private:
   }
 
   xcb_window_t m_window;
+  bool m_is_done;
   bool m_is_withdrawing{};
   std::chrono::steady_clock::time_point m_deadline{
       std::chrono::steady_clock::now() + patience()};

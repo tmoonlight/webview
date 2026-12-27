@@ -206,6 +206,7 @@ TEST_CASE("Ensure that narrow/wide string conversion works on Windows") {
 #ifdef WEBVIEW_CHROMIUM
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -280,6 +281,26 @@ TEST_CASE("Ensure that Chromium-based browsers can be located") {
   options.override_executable = root + "/missing";
   REQUIRE(locate(options).empty());
 
+  REQUIRE(std::system(("rm -r " + root).c_str()) == 0);
+}
+
+TEST_CASE("Existing browser preferences aren't changed") {
+  using webview::detail::chromium::create_preferences;
+
+  std::string root{"/tmp/webview_test_XXXXXX"};
+  REQUIRE(mkdtemp(&root[0]) != nullptr);
+  auto path = root + "/data/Default/Preferences";
+  auto read = [&] {
+    std::ifstream file{path};
+    return std::string{std::istreambuf_iterator<char>{file}, {}};
+  };
+  REQUIRE(create_preferences(root + "/data"));
+  REQUIRE(webview::detail::json_parse(
+              webview::detail::json_parse(read(), "translate", 0), "enabled",
+              0) == "false");
+  std::ofstream{path} << "{}";
+  REQUIRE(create_preferences(root + "/data"));
+  REQUIRE(read() == "{}");
   REQUIRE(std::system(("rm -r " + root).c_str()) == 0);
 }
 

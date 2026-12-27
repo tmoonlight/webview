@@ -360,6 +360,7 @@ public:
     pending.handler = std::move(handler);
     pending.view = std::make_shared<chromium_view>();
     pending.deadline = std::chrono::steady_clock::now() + startup_timeout();
+    expect_window(pending.secret);
     // CDP can only create windows with tabs and address bar. However, if we
     // start another process with the same user data then that will tell the
     // first process to create a window, and exit.
@@ -369,6 +370,7 @@ public:
     }
     arguments.emplace_back("--window-size=1,1");
     if (!spawn(m_browser.executable, arguments)) {
+      forget_window(pending.secret);
       return error_info{WEBVIEW_ERROR_UNSPECIFIED, "Unable to create process"};
     }
     m_pending_views.push_back(std::move(pending));
@@ -594,7 +596,12 @@ private:
         errors += "\n  " + browser.executable + ": Skipped";
         continue;
       }
+      if (m_x11.is_open()) {
+        m_cdp.set_other_source(xcb_get_file_descriptor(m_x11.get()),
+                               [this] { handle_x11_events(); });
+      }
       auto error = try_start_browser(browser, debug);
+      m_cdp.set_other_source(-1, nullptr);
       if (error.empty()) {
         m_browser = browser;
         return;
@@ -610,15 +617,25 @@ private:
   /// Returns an error message, or an empty string if successful.
   std::string try_start_browser(const chromium::installation &browser,
                                 bool debug) {
+    // The title is how we find the window. The process ID doesn't work because
+    // it's different inside of a sandbox (snap, flatpak).
+    auto title = create_secret();
+    expect_window(title);
+    auto error = try_start_browser(browser, debug, title);
+    forget_window(title);
+    return error;
+  }
+
+  std::string try_start_browser(const chromium::installation &browser,
+                                bool debug, const std::string &title) {
     m_target_id.clear();
     m_session_id.clear();
     auto app_name = get_app_name();
     if (!m_user_data.acquire(chromium::get_user_data_root(browser, app_name))) {
       return "Unable to create user data directory";
     }
-    // The title is how we find the window. The process ID doesn't work because
-    // it's different inside of a sandbox (snap, flatpak).
-    auto title = create_secret();
+    // The browser works without these, too.
+    chromium::create_preferences(m_user_data.path());
     auto arguments = create_arguments(app_name, title);
     arguments.emplace_back("--remote-debugging-pipe");
     if (!m_process.start(browser.executable, arguments, m_user_data.lock_fd(),
@@ -778,19 +795,54 @@ private:
                session_id, {});
   }
 
+  // Must be called before the browser can create the window.
+  void expect_window(const std::string &title) {
+    if (m_x11.is_open()) {
+      if (!m_catcher) {
+        m_catcher.reset(new chromium::x11_catcher{m_x11});
+      }
+      m_catcher->add(title);
+    }
+  }
+
+  void forget_window(const std::string &title) {
+    if (m_catcher) {
+      m_catcher->remove(title);
+    }
+  }
+
+  std::unique_ptr<chromium::x11_takeover>
+  take_window(const std::string &title) {
+    auto is_managed = false;
+    auto window = m_catcher->find(title);
+    if (!window) {
+      // We may have been too slow.
+      window = m_x11.find_window(title);
+      is_managed = true;
+    }
+    if (!window) {
+      return nullptr;
+    }
+    forget_window(title);
+    return std::unique_ptr<chromium::x11_takeover>{
+        new chromium::x11_takeover{window, is_managed}};
+  }
+
   std::string find_window(const std::string &title) {
     auto deadline = std::chrono::steady_clock::now() + command_timeout();
-    xcb_window_t window{};
-    while (!(window = m_x11.find_window(title))) {
+    auto takeover = take_window(title);
+    while (!takeover) {
       if (std::chrono::steady_clock::now() > deadline) {
         return "Unable to find the window";
       }
       g_usleep(2000);
+      handle_x11_events();
+      takeover = take_window(title);
     }
-    chromium::x11_takeover takeover{window};
-    while (!takeover.advance(m_x11)) {
+    while (!takeover->advance(m_x11)) {
       g_usleep(2000);
     }
+    auto window = takeover->window();
     xcb_window_t existing_window{};
     if (m_options.get_window) {
       existing_window = m_options.get_window();
@@ -1192,6 +1244,9 @@ private:
 
   void handle_x11_events() {
     while (auto event = m_x11.next_event()) {
+      if (m_catcher) {
+        m_catcher->handle_event(*event);
+      }
       if (m_window) {
         m_window->handle_event(*event);
       }
@@ -1220,6 +1275,7 @@ private:
         pending.view->navigate(pending.options.url);
         pending.handler(pending.view);
       } else {
+        forget_window(pending.secret);
         pending.view->close();
         pending.handler(nullptr);
       }
@@ -1235,9 +1291,7 @@ private:
   bool advance(pending_view &pending) {
     auto &view = *pending.view;
     if (!pending.takeover) {
-      if (auto window = m_x11.find_window(pending.secret)) {
-        pending.takeover.reset(new chromium::x11_takeover{window});
-      }
+      pending.takeover = take_window(pending.secret);
       return false;
     }
     if (!view.m_is_ready) {
@@ -1522,6 +1576,7 @@ private:
   guint m_source{};
 
   chromium::x11_connection m_x11;
+  std::unique_ptr<chromium::x11_catcher> m_catcher;
   std::unique_ptr<chromium::x11_main_window> m_window;
   std::function<void()> m_on_window_state_changed;
   guint m_x11_source{};
