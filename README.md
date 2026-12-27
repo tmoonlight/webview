@@ -392,14 +392,16 @@ options.frameless = true;
 webview::webview w(false, nullptr, options);
 ```
 
-* **Windows without a title bar.** The page draws its own, and says where the window can be moved with `app-region: drag` and `app-region: no-drag` in CSS. Also add `-webkit-app-region` for old browsers.
+* **Windows without a title bar.** The page draws its own, and says where the window can be moved with `app-region: drag` and `app-region: no-drag` in CSS. Also add `-webkit-app-region` for old browsers. If CSS isn't flexible enough, assign a function to `window.__webview__.getDragArea` that takes a mouse event and returns a rectangle or `null`.
 * **Browser views inside of the window** (`create_view()`), each with separate cookies and storage if you want. The page of the main window can show menus and dialogs on top of a view (`set_cutouts()`).
 * **Closing and hiding.** `set_close_handler()` can keep the application running when the user closes the window, and `hide()`/`show()` make it possible to use a tray icon.
+* **Existing windows.** `get_window` in `chromium_options` puts the browser into a window of a UI toolkit such as GTK. `handle_client_message()` must then be called for messages that the window receives.
+* **File paths.** `window.__webview__.getFilePaths(files)` returns a promise with the paths of files that the user has dropped or selected.
 * **CDP.** `send_cdp_command()` gives access to everything else that the browser can do, for the window and for views.
 
 ### Differences
 
-* Existing windows can't be used, and native handles aren't available.
+* The `window` argument of the constructor can't be used (see `get_window` instead), and native handles aren't available.
 * `set_html()` is limited to about 1.5 MB.
 * Without X11, the browser's own window is used. Its title is the title of the page, and minimum and maximum sizes aren't supported.
 * The page can detect that the browser is controlled by an application (`navigator.webdriver`). Some websites may reject that.

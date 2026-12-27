@@ -366,6 +366,39 @@ TEST_CASE("Frames can't use bindings") {
   REQUIRE(call_count == 0);
 }
 
+TEST_CASE("The page can get the path of a file") {
+  std::string file_name{"/tmp/webview_test_XXXXXX"};
+  REQUIRE(mkstemp(&file_name[0]) >= 0);
+  webview::webview w(false, nullptr);
+  std::string result;
+  w.bind("ready", [&](const std::string & /*req*/) -> std::string {
+    // The same as when the user selects a file
+    w.send_cdp_command(
+        "Runtime.evaluate", "{\"expression\":\"f\"}",
+        [&](const webview::detail::chromium::cdp_response &response) {
+          using webview::detail::json_escape;
+          using webview::detail::json_parse;
+          auto input = json_parse(response.result, "result", 0);
+          w.send_cdp_command(
+              "DOM.setFileInputFiles",
+              "{\"files\":[" + json_escape(file_name) + "],\"objectId\":" +
+                  json_escape(json_parse(input, "objectId", 0)) + "}");
+          w.eval("__webview__.getFilePaths([f.files[0], new File([], 'x')])"
+                 ".then(paths => done(...paths))");
+        });
+    return "";
+  });
+  w.bind("done", [&](const std::string &req) -> std::string {
+    result = req;
+    w.terminate();
+    return "";
+  });
+  w.set_html("<input type=file id=f><script>ready()</script>");
+  w.run();
+  REQUIRE(result == "[\"" + file_name + "\",\"\"]");
+  std::remove(file_name.c_str());
+}
+
 TEST_CASE("Unsuitable browsers are rejected") {
   webview::detail::chromium_options options;
   options.min_browser_version = 9999;

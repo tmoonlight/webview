@@ -83,6 +83,17 @@ struct rectangle {
 /// Shares its connection with all of the classes below.
 class x11_connection {
 public:
+  template <typename T> struct free_reply {
+    void operator()(T *reply) const {
+      std::free(reply); // NOLINT(cppcoreguidelines-no-malloc)
+    }
+  };
+
+  template <typename T>
+  static std::unique_ptr<T, free_reply<T>> make_reply(T *reply) {
+    return std::unique_ptr<T, free_reply<T>>{reply};
+  }
+
   x11_connection() = default;
   ~x11_connection() { close(); }
 
@@ -108,6 +119,7 @@ public:
   }
 
   void close() {
+    m_queued_event.reset();
     if (m_connection) {
       xcb_disconnect(m_connection);
       m_connection = nullptr;
@@ -116,6 +128,28 @@ public:
   }
 
   xcb_connection_t *get() const { return m_connection; }
+
+  /// Checks whether there are events that have been read already.
+  ///
+  /// Not only waiting for a reply but also sending a request may cause events to
+  /// be read. An event loop that only waits for incoming data doesn't notice
+  /// those, so this must be checked each time before waiting.
+  bool has_queued_event() {
+    if (!m_queued_event) {
+      m_queued_event = make_reply(xcb_poll_for_queued_event(m_connection));
+    }
+    return m_queued_event != nullptr;
+  }
+
+  /// Returns the next event, or a null pointer if there is none.
+  std::unique_ptr<xcb_generic_event_t, free_reply<xcb_generic_event_t>>
+  next_event() {
+    if (has_queued_event()) {
+      return std::move(m_queued_event);
+    }
+    return make_reply(xcb_poll_for_event(m_connection));
+  }
+
   xcb_window_t root() const { return m_root; }
   bool is_open() const { return m_connection != nullptr; }
   void flush() const { xcb_flush(m_connection); }
@@ -226,21 +260,12 @@ public:
                          &mode);
   }
 
-  template <typename T> struct free_reply {
-    void operator()(T *reply) const {
-      std::free(reply); // NOLINT(cppcoreguidelines-no-malloc)
-    }
-  };
-
-  template <typename T>
-  static std::unique_ptr<T, free_reply<T>> make_reply(T *reply) {
-    return std::unique_ptr<T, free_reply<T>>{reply};
-  }
-
 private:
   xcb_connection_t *m_connection{};
   xcb_window_t m_root{};
   std::map<std::string, xcb_atom_t> m_atoms;
+  std::unique_ptr<xcb_generic_event_t, free_reply<xcb_generic_event_t>>
+      m_queued_event;
 };
 
 /// Makes the window manager forget about a browser window. That has to be done
@@ -475,10 +500,8 @@ public:
 
   x11_drop_relay(x11_connection &x11, xcb_window_t window,
                  find_target_t find_target)
-      : m_x11(x11), m_window(window), m_find_target(std::move(find_target)) {}
-
-  /// Tells other applications that they can use the window.
-  void enable() {
+      : m_x11(x11), m_window(window), m_find_target(std::move(find_target)) {
+    // Tell other applications that they can use the window.
     const std::uint32_t version = 5;
     xcb_change_property(m_x11.get(), XCB_PROP_MODE_REPLACE, m_window,
                         m_x11.atom("XdndAware"), XCB_ATOM_ATOM, 32, 1,
@@ -596,42 +619,24 @@ public:
     std::function<void(int x, int y, int button)> on_click;
   };
 
-  x11_main_window(x11_connection &x11, const std::string &app_name,
-                  bool frameless, handlers callbacks)
+  /// Creates a new window, or uses an existing one if @p window isn't zero. The
+  /// owner of an existing window has to set all of its properties, and has to
+  /// pass messages on to @ref handle_client_message.
+  x11_main_window(x11_connection &x11, xcb_window_t window,
+                  const std::string &app_name, bool frameless,
+                  handlers callbacks)
       : m_x11(x11),
-        m_window(xcb_generate_id(x11.get())),
+        m_window(window),
         m_is_frameless(frameless),
-        m_handlers(std::move(callbacks)),
-        m_drop_relay(x11, m_window,
-                     [this](int x, int y) { return find_content_at(x, y); }) {
-    const std::array<std::uint32_t, 2> values{
-        {0xffffff, XCB_EVENT_MASK_STRUCTURE_NOTIFY |
-                       XCB_EVENT_MASK_PROPERTY_CHANGE |
-                       XCB_EVENT_MASK_FOCUS_CHANGE}};
-    xcb_create_window(x11.get(), XCB_COPY_FROM_PARENT, m_window, x11.root(), 0,
-                      0, static_cast<std::uint16_t>(m_width),
-                      static_cast<std::uint16_t>(m_height), 0,
-                      XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT,
-                      XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, values.data());
-    // Instance and class, both with null terminator
-    auto null = std::string(1, '\0');
-    set_text("WM_CLASS", app_name + null + app_name + null, XCB_ATOM_STRING);
-    set_values("_NET_WM_PID", XCB_ATOM_CARDINAL,
-               {static_cast<std::uint32_t>(::getpid())});
-    set_values("WM_PROTOCOLS", XCB_ATOM_ATOM,
-               {x11.atom("WM_DELETE_WINDOW"), x11.atom("WM_TAKE_FOCUS")});
-    // Tell the window manager to not give keyboard focus to the window itself,
-    // only to notify us ("globally active" in the ICCCM). Otherwise the browser
-    // would lose focus for a moment with every click, and close its menus.
-    constexpr const std::uint32_t has_input_hint = 1;
-    set_values("WM_HINTS", XCB_ATOM_WM_HINTS,
-               {has_input_hint, 0, 0, 0, 0, 0, 0, 0, 0});
-    set_title(app_name);
-    m_drop_relay.enable();
-    if (frameless) {
-      // Only the "decorations" field is valid, and it's 0.
-      set_values("_MOTIF_WM_HINTS", x11.atom("_MOTIF_WM_HINTS"),
-                 {2, 0, 0, 0, 0});
+        m_handlers(std::move(callbacks)) {
+    if (window) {
+      attach();
+    } else {
+      create(app_name);
+    }
+    m_drop_relay.reset(new x11_drop_relay{
+        x11, m_window, [this](int x, int y) { return find_content_at(x, y); }});
+    if (m_is_frameless) {
       create_edges();
     }
     x11.flush();
@@ -639,10 +644,19 @@ public:
 
   ~x11_main_window() {
     m_page.reset();
-    if (m_x11.is_open()) {
-      xcb_destroy_window(m_x11.get(), m_window);
-      m_x11.flush();
+    if (!m_x11.is_open()) {
+      return;
     }
+    if (m_is_owner) {
+      xcb_destroy_window(m_x11.get(), m_window);
+    } else {
+      for (auto edge : m_edges) {
+        if (edge) {
+          xcb_destroy_window(m_x11.get(), edge);
+        }
+      }
+    }
+    m_x11.flush();
   }
 
   x11_main_window(const x11_main_window &) = delete;
@@ -785,11 +799,31 @@ public:
     }
   }
 
+  void focus_page() { set_focus(m_page.get()); }
+
   /// Decides which browser window gets keyboard input.
   void set_focus(x11_container *container) {
     m_focused = container;
     if (container) {
       container->focus();
+    }
+  }
+
+  /// Handles messages from the window manager and from drag sources. X11 only
+  /// delivers those to the connection that has created the window.
+  void handle_client_message(const xcb_client_message_event_t &event) {
+    if (event.window != m_window) {
+      return;
+    }
+    if (event.type != m_x11.atom("WM_PROTOCOLS")) {
+      m_drop_relay->handle_message(event);
+      return;
+    }
+    auto protocol = event.data.data32[0];
+    if (protocol == m_x11.atom("WM_DELETE_WINDOW")) {
+      m_handlers.on_close();
+    } else if (protocol == m_x11.atom("WM_TAKE_FOCUS")) {
+      set_focus(m_focused);
     }
   }
 
@@ -841,7 +875,7 @@ public:
       break;
     }
     case XCB_CLIENT_MESSAGE:
-      on_client_message(
+      handle_client_message(
           reinterpret_cast<const xcb_client_message_event_t &>(event));
       break;
     case XCB_BUTTON_PRESS:
@@ -863,6 +897,53 @@ private:
   // corner and continue clockwise.
   enum : std::uint32_t { move_action = 8 };
   static constexpr const int edge_count = 8;
+
+  static constexpr const std::uint32_t window_events =
+      XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE |
+      XCB_EVENT_MASK_FOCUS_CHANGE;
+
+  void attach() {
+    const std::uint32_t events = window_events;
+    xcb_change_window_attributes(m_x11.get(), m_window, XCB_CW_EVENT_MASK,
+                                 &events);
+    auto geometry = x11_connection::make_reply(xcb_get_geometry_reply(
+        m_x11.get(), xcb_get_geometry(m_x11.get(), m_window), nullptr));
+    if (geometry) {
+      m_width = geometry->width;
+      m_height = geometry->height;
+    }
+    read_state();
+  }
+
+  void create(const std::string &app_name) {
+    m_window = xcb_generate_id(m_x11.get());
+    m_is_owner = true;
+    const std::array<std::uint32_t, 2> values{{0xffffff, window_events}};
+    xcb_create_window(m_x11.get(), XCB_COPY_FROM_PARENT, m_window, m_x11.root(),
+                      0, 0, static_cast<std::uint16_t>(m_width),
+                      static_cast<std::uint16_t>(m_height), 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT,
+                      XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, values.data());
+    // Instance and class, both with null terminator
+    auto null = std::string(1, '\0');
+    set_text("WM_CLASS", app_name + null + app_name + null, XCB_ATOM_STRING);
+    set_values("_NET_WM_PID", XCB_ATOM_CARDINAL,
+               {static_cast<std::uint32_t>(::getpid())});
+    set_values("WM_PROTOCOLS", XCB_ATOM_ATOM,
+               {m_x11.atom("WM_DELETE_WINDOW"), m_x11.atom("WM_TAKE_FOCUS")});
+    // Tell the window manager to not give keyboard focus to the window itself,
+    // only to notify us ("globally active" in the ICCCM). Otherwise the browser
+    // would lose focus for a moment with every click, and close its menus.
+    constexpr const std::uint32_t has_input_hint = 1;
+    set_values("WM_HINTS", XCB_ATOM_WM_HINTS,
+               {has_input_hint, 0, 0, 0, 0, 0, 0, 0, 0});
+    set_title(app_name);
+    if (m_is_frameless) {
+      // Only the "decorations" field is valid, and it's 0.
+      set_values("_MOTIF_WM_HINTS", m_x11.atom("_MOTIF_WM_HINTS"),
+                 {2, 0, 0, 0, 0});
+    }
+  }
 
   void set_text(const std::string &name, const std::string &value,
                 xcb_atom_t type) {
@@ -1009,22 +1090,6 @@ private:
     return changed;
   }
 
-  void on_client_message(const xcb_client_message_event_t &event) {
-    if (event.window != m_window) {
-      return;
-    }
-    if (event.type != m_x11.atom("WM_PROTOCOLS")) {
-      m_drop_relay.handle_message(event);
-      return;
-    }
-    auto protocol = event.data.data32[0];
-    if (protocol == m_x11.atom("WM_DELETE_WINDOW")) {
-      m_handlers.on_close();
-    } else if (protocol == m_x11.atom("WM_TAKE_FOCUS")) {
-      set_focus(m_focused);
-    }
-  }
-
   x11_container *find_container(xcb_window_t window) const {
     if (m_page && m_page->window() == window) {
       return m_page.get();
@@ -1135,9 +1200,10 @@ private:
 
   x11_connection &m_x11;
   xcb_window_t m_window;
+  bool m_is_owner{};
   bool m_is_frameless;
   handlers m_handlers;
-  x11_drop_relay m_drop_relay;
+  std::unique_ptr<x11_drop_relay> m_drop_relay;
   int m_width{640};
   int m_height{480};
   std::array<int, 2> m_min_size{};

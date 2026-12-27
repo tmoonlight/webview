@@ -97,10 +97,30 @@ struct chromium_options {
   /// what your page needs because distributions may have old browsers.
   int min_browser_version{};
 
+  /// Called with each browser before trying it. Return false to skip it.
+  std::function<bool(const chromium::installation &)> filter;
+
+  /// Called when a browser is older than @c min_browser_version, with its
+  /// version. It takes time to find that out so you may want to remember it.
+  std::function<void(const chromium::installation &, const std::string &)>
+      on_too_old;
+
   /// Use X11 (XWayland in the case of Wayland) and put the browser into a window
   /// of our own. This is required by everything below, and by functions that say
   /// so. The browser's own window is used instead if there is no X server.
   bool use_x11{};
+
+  /// Returns an existing X11 window to use instead of creating one, e.g. of a UI
+  /// toolkit. Called once a browser was found. Zero means that there is none.
+  ///
+  /// The page fills the window. All functions that change the window itself have
+  /// no effect, use the toolkit for that. The toolkit must
+  ///  - not give keyboard focus to the window (see "globally active" in the
+  ///    ICCCM), and
+  ///  - pass on client messages to @ref chromium_engine::handle_client_message.
+  ///
+  /// Implies @c use_x11.
+  std::function<xcb_window_t()> get_window;
 
   /// Remove the title bar and borders. The page can define areas for moving the
   /// window with the CSS property "app-region" (values "drag" and "no-drag").
@@ -120,7 +140,7 @@ public:
       throw exception{WEBVIEW_ERROR_INVALID_ARGUMENT,
                       "Chromium can't be embedded into an existing window"};
     }
-    if (m_options.use_x11 || m_options.frameless) {
+    if (m_options.use_x11 || m_options.frameless || m_options.get_window) {
       m_x11.open();
     }
     start_browser(debug);
@@ -134,13 +154,7 @@ public:
         this);
     m_is_ready = true;
     if (m_window) {
-      m_x11_source = g_unix_fd_add(
-          xcb_get_file_descriptor(m_x11.get()),
-          static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR),
-          +[](gint, GIOCondition, gpointer arg) -> gboolean {
-            return static_cast<chromium_engine *>(arg)->on_x11_readable();
-          },
-          this);
+      m_x11_source = add_x11_source();
       m_window_script = create_window_script();
       invalidate_user_scripts();
     }
@@ -150,7 +164,9 @@ public:
   return window." + std::string{message_function_name} +
                     "(" + json_escape(m_secret) + " + message);\n\
 }");
-    dispatch_size_default();
+    if (!m_options.get_window) {
+      dispatch_size_default();
+    }
   }
 
   chromium_engine(const chromium_engine &) = delete;
@@ -284,6 +300,38 @@ public:
     return {};
   }
 
+  /// Handles messages that were sent to the window returned by
+  /// @c chromium_options::get_window.
+  void handle_client_message(const xcb_client_message_event_t &event) {
+    if (m_window) {
+      m_window->handle_client_message(event);
+    }
+  }
+
+  /// Gives keyboard focus to the page. Requires X11.
+  noresult focus() {
+    return with_window(
+        [](chromium::x11_main_window &window) { window.focus_page(); });
+  }
+
+  /// Sets a function that is called when the browser has crashed or was closed
+  /// by something else, instead of stopping the run loop. This instance can't be
+  /// used anymore after that.
+  void set_browser_gone_handler(std::function<void()> handler) {
+    m_on_browser_gone = std::move(handler);
+  }
+
+  /// Sets a function that is called with the URL when the page opens a new
+  /// window, instead of opening one. Requires X11.
+  void set_new_window_handler(std::function<void(const std::string &)> f) {
+    m_on_new_window = std::move(f);
+  }
+
+  /// Receives Chrome DevTools Protocol events from the page.
+  void set_cdp_event_handler(chromium_view::event_handler_t handler) {
+    m_on_cdp_event = std::move(handler);
+  }
+
   /// Creates a browser view inside of the window. Requires X11.
   ///
   /// The view has no size until @ref chromium_view::set_bounds is called.
@@ -364,7 +412,9 @@ protected:
   // has an effect on pages that don't have their own.
   noresult set_title_impl(const std::string &title) override {
     if (m_window) {
-      m_window->set_title(title);
+      if (!m_options.get_window) {
+        m_window->set_title(title);
+      }
       return {};
     }
     auto set_title = "document.title = " + json_escape(title) + ";";
@@ -380,7 +430,8 @@ protected:
 
   noresult set_size_impl(int width, int height, webview_hint_t hints) override {
     if (m_window) {
-      return set_x11_window_size(width, height, hints);
+      return m_options.get_window ? noresult{}
+                                  : set_x11_window_size(width, height, hints);
     }
     // CDP has no command for restricting the size.
     if (hints == WEBVIEW_HINT_MIN || hints == WEBVIEW_HINT_MAX) {
@@ -523,6 +574,10 @@ private:
     // permissions, so try the others before giving up.
     std::string errors;
     for (const auto &browser : browsers) {
+      if (m_options.filter && !m_options.filter(browser)) {
+        errors += "\n  " + browser.executable + ": Skipped";
+        continue;
+      }
       auto error = try_start_browser(browser, debug);
       if (error.empty()) {
         m_browser = browser;
@@ -569,6 +624,9 @@ private:
     auto major_version = std::atoi(
         m_browser_version.substr(m_browser_version.find('/') + 1).c_str());
     if (major_version < m_options.min_browser_version) {
+      if (m_options.on_too_old) {
+        m_options.on_too_old(browser, m_browser_version);
+      }
       return "Too old (" + m_browser_version + ")";
     }
     while (m_target_id.empty()) {
@@ -686,8 +744,16 @@ private:
     while (!takeover.advance(m_x11)) {
       g_usleep(2000);
     }
+    xcb_window_t existing_window{};
+    if (m_options.get_window) {
+      existing_window = m_options.get_window();
+      if (!existing_window) {
+        return "There is no window to use";
+      }
+    }
     m_window.reset(new chromium::x11_main_window{
         m_x11,
+        existing_window,
         get_app_name(),
         m_options.frameless,
         {[this] {
@@ -804,6 +870,20 @@ private:
     }\n\
   }\n\
   function getDragArea(event) {\n\
+    var r = null;\n\
+    // The page can decide by itself. It returns a rectangle or null.\n\
+    if (typeof window.__webview__.getDragArea === 'function') {\n\
+      r = window.__webview__.getDragArea(event);\n\
+    } else {\n\
+      var element = findDragElement(event);\n\
+      r = element && element.getBoundingClientRect();\n\
+    }\n\
+    if (!r) { return [0, 0, 0, 0]; }\n\
+    return [r.left, r.top, r.width, r.height].map(function(n) {\n\
+      return Math.round(n * devicePixelRatio);\n\
+    });\n\
+  }\n\
+  function findDragElement(event) {\n\
     var path = event.composedPath();\n\
     var element = null;\n\
     for (var i = 0; i < path.length; ++i) {\n\
@@ -814,11 +894,7 @@ private:
       if (region === 'drag') { element = path[i]; }\n\
       else if (region === 'no-drag' || element) { break; }\n\
     }\n\
-    if (!element) { return [0, 0, 0, 0]; }\n\
-    var r = element.getBoundingClientRect();\n\
-    return [r.left, r.top, r.width, r.height].map(function(n) {\n\
-      return Math.round(n * devicePixelRatio);\n\
-    });\n\
+    return element;\n\
   }\n\
   window.addEventListener('mousemove', function(event) {\n\
     if (!event.buttons) { send('drag', getDragArea(event)); }\n\
@@ -854,7 +930,88 @@ private:
 })()";
   }
 
+  // Adds window.__webview__.getFilePaths(), which returns a promise. Pages can't
+  // normally get the path of a file that was dropped or selected.
+  std::string create_files_script() const {
+    return "if (window === window.top) (function() {\n\
+  'use strict';\n\
+  var post = window." +
+           std::string{window_message_function_name} + ";\n\
+  var requests = {};\n\
+  var lastId = 0;\n\
+  window.__webview__.getFilePaths = function(files) {\n\
+    files = Array.prototype.slice.call(files);\n\
+    return new Promise(function(resolve) {\n\
+      if (!files.length) { resolve([]); return; }\n\
+      requests[++lastId] = { files: files, resolve: resolve };\n\
+      post(" +
+           json_escape(m_secret) +
+           " + ['files', lastId, files.length].join(' '));\n\
+    });\n\
+  };\n\
+  window.__webview__.getRequestedFile = function(id, index) {\n\
+    return requests[id].files[index];\n\
+  };\n\
+  window.__webview__.onFilePaths = function(id, paths) {\n\
+    requests[id].resolve(paths);\n\
+    delete requests[id];\n\
+  };\n\
+})()";
+  }
+
+  void get_file_paths(int request_id, int count) {
+    struct request {
+      std::vector<std::string> paths;
+      int remaining;
+    };
+    auto state = std::make_shared<request>();
+    state->paths.resize(static_cast<size_t>(count));
+    state->remaining = count;
+    auto on_path = [this, state, request_id](size_t index,
+                                             const std::string &path) {
+      state->paths[index] = path;
+      if (--state->remaining > 0) {
+        return;
+      }
+      std::string paths;
+      for (const auto &value : state->paths) {
+        paths += (paths.empty() ? "" : ",") + json_escape(value);
+      }
+      eval_impl("window.__webview__.onFilePaths(" + std::to_string(request_id) +
+                ",[" + paths + "])");
+      send_cdp_command("Runtime.releaseObjectGroup",
+                       "{\"objectGroup\":\"webview_files\"}");
+    };
+    for (size_t i = 0; i < state->paths.size(); ++i) {
+      auto expression = "window.__webview__.getRequestedFile(" +
+                        std::to_string(request_id) + "," + std::to_string(i) +
+                        ")";
+      send_cdp_command(
+          "Runtime.evaluate",
+          "{\"expression\":" + json_escape(expression) +
+              ",\"objectGroup\":\"webview_files\"}",
+          [this, on_path, i](const chromium::cdp_response &response) {
+            auto object = json_parse(response.result, "result", 0);
+            send_cdp_command(
+                "DOM.getFileInfo",
+                "{\"objectId\":" +
+                    json_escape(json_parse(object, "objectId", 0)) + "}",
+                [on_path, i](const chromium::cdp_response &info) {
+                  on_path(i, info.ok ? json_parse(info.result, "path", 0)
+                                     : std::string{});
+                });
+          });
+    }
+  }
+
   void on_window_message(const std::string &message) {
+    int request_id{};
+    int count{};
+    // NOLINTNEXTLINE(cert-err34-c)
+    if (std::sscanf(message.c_str(), "files %d %d", &request_id, &count) == 2) {
+      get_file_paths(request_id, count);
+      return;
+    }
     if (!m_window) {
       return;
     }
@@ -892,6 +1049,42 @@ private:
     }
   }
 
+  struct x11_source {
+    GSource base;
+    chromium_engine *engine;
+    gpointer fd_tag;
+  };
+
+  guint add_x11_source() {
+    static GSourceFuncs functions{
+        +[](GSource *source, gint *timeout) -> gboolean {
+          *timeout = -1;
+          return reinterpret_cast<x11_source *>(source)
+              ->engine->m_x11.has_queued_event();
+        },
+        +[](GSource *source) -> gboolean {
+          auto *self = reinterpret_cast<x11_source *>(source);
+          return g_source_query_unix_fd(source, self->fd_tag) != 0 ||
+                 self->engine->m_x11.has_queued_event();
+        },
+        +[](GSource *source, GSourceFunc, gpointer) -> gboolean {
+          return reinterpret_cast<x11_source *>(source)
+              ->engine->on_x11_readable();
+        },
+        nullptr,
+        nullptr,
+        nullptr};
+    auto *source = g_source_new(&functions, sizeof(x11_source));
+    auto *self = reinterpret_cast<x11_source *>(source);
+    self->engine = this;
+    self->fd_tag = g_source_add_unix_fd(
+        source, xcb_get_file_descriptor(m_x11.get()),
+        static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR));
+    auto id = g_source_attach(source, nullptr);
+    g_source_unref(source);
+    return id;
+  }
+
   gboolean on_x11_readable() {
     handle_x11_events();
     if (xcb_connection_has_error(m_x11.get())) {
@@ -902,8 +1095,7 @@ private:
   }
 
   void handle_x11_events() {
-    while (auto event = chromium::x11_connection::make_reply(
-               xcb_poll_for_event(m_x11.get()))) {
+    while (auto event = m_x11.next_event()) {
       if (m_window) {
         m_window->handle_event(*event);
       }
@@ -927,8 +1119,6 @@ private:
         ++it;
       }
     }
-    // Waiting for replies may have caused events to be read.
-    handle_x11_events();
     for (auto &pending : finished) {
       if (pending.view->m_container) {
         pending.view->navigate(pending.options.url);
@@ -984,8 +1174,10 @@ private:
         return;
       }
     }
-    if (is_new && has_view_target(json_parse(target, "openerId", 0))) {
-      // The view is told about the URL by another event.
+    auto opener = json_parse(target, "openerId", 0);
+    if (is_new && (has_view_target(opener) ||
+                   (m_on_new_window && opener == m_target_id))) {
+      // We get the URL from another event.
       m_cdp.send("Target.closeTarget", "{\"targetId\":" + json_escape(id) + "}",
                  {}, {});
     }
@@ -1093,7 +1285,14 @@ private:
       }
       return;
     }
-    if (method == "Runtime.bindingCalled") {
+    if (m_on_cdp_event && !session_id.empty()) {
+      m_on_cdp_event(method, params);
+    }
+    if (method == "Page.windowOpen") {
+      if (m_on_new_window) {
+        m_on_new_window(json_parse(params, "url", 0));
+      }
+    } else if (method == "Runtime.bindingCalled") {
       auto payload = json_parse(params, "payload", 0);
       if (payload.compare(0, m_secret.size(), m_secret) != 0) {
         return;
@@ -1135,12 +1334,17 @@ private:
       return;
     }
     m_is_window_closed = true;
-    if (m_window) {
+    if (m_window && !m_options.get_window) {
       m_window->hide();
     }
     // The browser would keep running if the page has opened other windows.
     m_cdp.send("Browser.close", {}, {}, {});
-    on_window_destroyed();
+    if (m_on_browser_gone) {
+      on_window_destroyed(true);
+      m_on_browser_gone();
+    } else {
+      on_window_destroyed();
+    }
   }
 
   void on_evaluated(const chromium::cdp_response &response) {
@@ -1175,7 +1379,8 @@ private:
     }
     m_registered_scripts.clear();
     auto scripts = m_user_scripts;
-    for (const auto &script : {m_title_script, m_window_script}) {
+    for (const auto &script :
+         {m_title_script, create_files_script(), m_window_script}) {
       if (!script.empty()) {
         scripts.push_back(script);
       }
@@ -1216,6 +1421,9 @@ private:
   std::function<void()> m_on_window_state_changed;
   guint m_x11_source{};
   std::function<bool()> m_on_close;
+  std::function<void()> m_on_browser_gone;
+  std::function<void(const std::string &)> m_on_new_window;
+  chromium_view::event_handler_t m_on_cdp_event;
   double m_scale{1};
   bool m_is_shown{};
   bool m_is_size_fixed{};
