@@ -366,6 +366,46 @@ TEST_CASE("Frames can't use bindings") {
   REQUIRE(call_count == 0);
 }
 
+TEST_CASE("Browser shortcuts are disabled unless used by the page") {
+  webview::detail::chromium_options options;
+  options.disable_browser_shortcuts = true;
+  webview::webview w(false, nullptr, options);
+  std::string result;
+  auto press = [&](char letter) {
+    auto code = std::to_string(static_cast<int>(letter));
+    w.send_cdp_command("Input.dispatchKeyEvent",
+                       "{\"type\":\"rawKeyDown\",\"modifiers\":2,"
+                       "\"windowsVirtualKeyCode\":" +
+                           code + ",\"key\":\"" +
+                           static_cast<char>(std::tolower(letter)) + "\"}");
+  };
+  w.bind("ready", [&](const std::string & /*req*/) -> std::string {
+    // Closes the window, is used by the page, copies text
+    for (auto letter : {'W', 'K', 'C'}) {
+      press(letter);
+    }
+    return "";
+  });
+  w.bind("done", [&](const std::string &req) -> std::string {
+    result = req;
+    w.terminate();
+    return "";
+  });
+  w.set_html(R"html(<script>
+    const log = [];
+    addEventListener('keydown', e => {
+      const before = e.defaultPrevented;
+      setTimeout(() => {
+        log.push(e.key, before, e.defaultPrevented);
+        if (log.length === 9) { done(...log); }
+      });
+    });
+    ready();
+  </script>)html");
+  w.run();
+  REQUIRE(result == R"(["w",false,true,"k",false,true,"c",false,false])");
+}
+
 TEST_CASE("The page can get the path of a file") {
   std::string file_name{"/tmp/webview_test_XXXXXX"};
   REQUIRE(mkstemp(&file_name[0]) >= 0);

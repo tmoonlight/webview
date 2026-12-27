@@ -397,6 +397,7 @@ webview::webview w(false, nullptr, options);
 * **Closing and hiding.** `set_close_handler()` can keep the application running when the user closes the window, and `hide()`/`show()` make it possible to use a tray icon.
 * **Existing windows.** `get_window` in `chromium_options` puts the browser into a window of a UI toolkit such as GTK. `handle_client_message()` must then be called for messages that the window receives.
 * **File paths.** `window.__webview__.getFilePaths(files)` returns a promise with the paths of files that the user has dropped or selected.
+* **Keyboard shortcuts.** Set `disable_browser_shortcuts` in `chromium_options` so that keys such as Ctrl+W don't affect the browser. Your page can still use them.
 * **CDP.** `send_cdp_command()` gives access to everything else that the browser can do, for the window and for views.
 
 ### Differences

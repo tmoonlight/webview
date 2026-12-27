@@ -105,6 +105,15 @@ struct chromium_options {
   std::function<void(const chromium::installation &, const std::string &)>
       on_too_old;
 
+  /// Additional arguments for the browser. Features in "--disable-features" are
+  /// combined with those that we disable.
+  std::vector<std::string> arguments;
+
+  /// Ignore the browser's own keyboard shortcuts, such as Ctrl+W, unless the
+  /// page handles them. Common shortcuts for editing text still work. Those for
+  /// developer tools also do if debugging is enabled. Doesn't affect views.
+  bool disable_browser_shortcuts{};
+
   /// Use X11 (XWayland in the case of Wayland) and put the browser into a window
   /// of our own. This is required by everything below, and by functions that say
   /// so. The browser's own window is used instead if there is no X server.
@@ -142,6 +151,9 @@ public:
     }
     if (m_options.use_x11 || m_options.frameless || m_options.get_window) {
       m_x11.open();
+    }
+    if (m_options.disable_browser_shortcuts) {
+      m_frame_script = create_shortcuts_script(debug);
     }
     start_browser(debug);
     on_window_created();
@@ -463,8 +475,12 @@ protected:
   }
 
   noresult navigate_impl(const std::string &url) override {
-    // Scripts must be in place before there is a new document.
+    // Scripts must be in place before there is a new document. The page would
+    // otherwise miss them if the server is fast, because it may be loaded by
+    // another process than the one that is still busy with adding the scripts.
     sync_user_scripts();
+    m_cdp.wait_until([this] { return m_pending_script_count == 0; },
+                     command_timeout());
     return send_cdp_command("Page.navigate",
                             "{\"url\":" + json_escape(url) + "}");
   }
@@ -664,20 +680,33 @@ private:
         "--password-store=basic",
         // Avoid offering to restore pages if we crashed the last time.
         "--hide-crash-restore-bubble",
-        "--disable-features=Translate",
     };
     if (m_x11.is_open()) {
       arguments.emplace_back("--ozone-platform=x11");
     }
+    // The browser only uses the last one if there is more than one.
+    const std::string disable_features_prefix{"--disable-features="};
+    std::string disabled_features{"Translate"};
+    auto add = [&](const std::string &argument) {
+      if (argument.compare(0, disable_features_prefix.size(),
+                           disable_features_prefix) == 0) {
+        disabled_features +=
+            "," + argument.substr(disable_features_prefix.size());
+      } else {
+        arguments.push_back(argument);
+      }
+    };
+    std::for_each(m_options.arguments.begin(), m_options.arguments.end(), add);
     auto additional = chromium::get_env("WEBVIEW_CHROMIUM_ARGUMENTS");
     gchar **values{};
     if (!additional.empty() &&
         g_shell_parse_argv(additional.c_str(), nullptr, &values, nullptr)) {
       for (auto **value = values; *value; ++value) {
-        arguments.emplace_back(*value);
+        add(*value);
       }
       g_strfreev(values);
     }
+    arguments.push_back(disable_features_prefix + disabled_features);
     return arguments;
   }
 
@@ -707,6 +736,7 @@ private:
     m_cdp.send("Page.enable", {}, m_session_id, {});
     // Bindings only work while this is enabled.
     m_cdp.send("Runtime.enable", {}, m_session_id, {});
+    add_frame_script(m_session_id);
     m_secret = create_secret();
     for (const auto *name :
          {message_function_name, window_message_function_name}) {
@@ -729,6 +759,23 @@ private:
       g_usleep(2000);
     }
     return {};
+  }
+
+  // Unlike user scripts, this script runs in all frames, but can't be seen by
+  // pages because it runs in its own world. Browsers may put a frame into a
+  // separate process, and that then counts as a separate target.
+  void add_frame_script(const std::string &session_id) {
+    if (m_frame_script.empty()) {
+      return;
+    }
+    m_cdp.send("Page.addScriptToEvaluateOnNewDocument",
+               "{\"source\":" + json_escape(m_frame_script) +
+                   ",\"worldName\":\"webview\",\"runImmediately\":true}",
+               session_id, {});
+    m_cdp.send("Target.setAutoAttach",
+               "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,"
+               "\"flatten\":true}",
+               session_id, {});
   }
 
   std::string find_window(const std::string &title) {
@@ -927,6 +974,55 @@ private:
   window.addEventListener('mouseover', function(event) {\n\
     if (!event.relatedTarget) { updatePosition(); }\n\
   });\n\
+})()";
+  }
+
+  // The browser only acts on a key if the page doesn't prevent that.
+  static std::string create_shortcuts_script(bool allow_devtools) {
+    return std::string{"(function() {\n\
+  'use strict';\n\
+  var allowDevtools = "} +
+           (allow_devtools ? "true" : "false") + ";\n\
+  function isBrowserShortcut(event) {\n\
+    var key = event.key;\n\
+    var ctrl = event.ctrlKey;\n\
+    var shift = event.shiftKey;\n\
+    if (event.isComposing || event.metaKey ||\n\
+        /^(Control|Shift|Alt|AltGraph)$/.test(key)) {\n\
+      return false;\n\
+    }\n\
+    // Same as the browser: this is the Latin letter in the case of other\n\
+    // keyboard layouts.\n\
+    var code = event.keyCode;\n\
+    var letter = code >= 65 && code <= 90 ? String.fromCharCode(code) : '';\n\
+    if (allowDevtools && (key === 'F12' ||\n\
+        (ctrl && shift && letter && 'CIJ'.indexOf(letter) >= 0))) {\n\
+      return false;\n\
+    }\n\
+    if (/^F\\d+$/.test(key)) { return !(shift && key === 'F10'); }\n\
+    if (/^Browser/.test(key)) { return true; }\n\
+    if (key === 'Escape') { return shift; }\n\
+    if (event.altKey) { return true; }\n\
+    if (!ctrl) { return false; }\n\
+    if (letter) {\n\
+      var node = event.composedPath()[0];\n\
+      var editing = node && node.isContentEditable ? 'ACVXYZBIU' : 'ACVXYZ';\n\
+      return editing.indexOf(letter) < 0;\n\
+    }\n\
+    if (key === 'Delete') { return shift; }\n\
+    return !/^(Arrow.*|Home|End|Insert|Backspace|Enter)$/.test(key);\n\
+  }\n\
+  function onKeyDown(event) {\n\
+    if (!event.defaultPrevented && isBrowserShortcut(event)) {\n\
+      event.preventDefault();\n\
+    }\n\
+  }\n\
+  // Add the listener each time so that it's the last one, after the page had\n\
+  // the opportunity to handle the key.\n\
+  window.addEventListener('keydown', function() {\n\
+    window.removeEventListener('keydown', onKeyDown);\n\
+    window.addEventListener('keydown', onKeyDown);\n\
+  }, true);\n\
 })()";
   }
 
@@ -1276,6 +1372,15 @@ private:
 
   void on_event(const std::string &method, const std::string &params,
                 const std::string &session_id) {
+    if (method == "Target.attachedToTarget") {
+      auto target = json_parse(params, "targetInfo", 0);
+      if (json_parse(target, "type", 0) == "iframe") {
+        auto frame_session_id = json_parse(params, "sessionId", 0);
+        m_cdp.send("Page.enable", {}, frame_session_id, {});
+        add_frame_script(frame_session_id);
+      }
+      return;
+    }
     if (!session_id.empty() && session_id != m_session_id) {
       auto views = m_views;
       for (const auto &view : views) {
@@ -1435,6 +1540,7 @@ private:
   std::list<std::string> m_user_scripts;
   std::string m_title_script;
   std::string m_window_script;
+  std::string m_frame_script;
   std::vector<std::string> m_registered_scripts;
   unsigned long m_last_user_script_id{};
   int m_pending_script_count{};

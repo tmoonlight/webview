@@ -378,6 +378,14 @@ public:
     update_visibility();
   }
 
+  /// Tells the browser whether the main window is hidden or minimized. Pages can
+  /// then stop drawing.
+  void set_main_window_hidden(bool hidden) {
+    m_is_main_window_hidden = hidden;
+    update_browser_state();
+    m_x11.flush();
+  }
+
   /// Areas where the windows below should be visible instead of the content,
   /// relative to the container.
   void set_cutouts(const std::vector<rectangle> &cutouts) {
@@ -425,7 +433,20 @@ private:
     } else {
       xcb_unmap_window(m_x11.get(), m_window);
     }
+    update_browser_state();
     m_x11.flush();
+  }
+
+  // Browsers don't notice that they are inside of a window that isn't visible.
+  // Normally the window manager would tell them, but that's our role here.
+  void update_browser_state() const {
+    std::vector<std::uint32_t> state;
+    if (m_is_main_window_hidden || !m_is_visible) {
+      state.push_back(m_x11.atom("_NET_WM_STATE_HIDDEN"));
+    }
+    xcb_change_property(m_x11.get(), XCB_PROP_MODE_REPLACE, m_content,
+                        m_x11.atom("_NET_WM_STATE"), XCB_ATOM_ATOM, 32,
+                        static_cast<std::uint32_t>(state.size()), state.data());
   }
 
   void update_shape() const {
@@ -484,6 +505,7 @@ private:
   int m_page_top{};
   std::vector<rectangle> m_cutouts;
   bool m_is_visible{true};
+  bool m_is_main_window_hidden{};
   bool m_is_input_enabled{true};
 };
 
@@ -671,6 +693,7 @@ public:
   /// Sets the browser window that fills this window.
   void set_page(xcb_window_t content) {
     m_page.reset(new x11_container{m_x11, m_window, content});
+    m_page->set_main_window_hidden(is_hidden());
     m_focused = m_page.get();
     if (m_is_frameless) {
       m_drag_window = create_input_window(content, XCB_CURSOR_NONE,
@@ -785,6 +808,7 @@ public:
 
   void add_view(x11_container *view) {
     m_views.push_back(view);
+    view->set_main_window_hidden(is_hidden());
     if (m_is_frameless) {
       raise_edges();
     }
@@ -843,9 +867,21 @@ public:
       }
       break;
     }
+    case XCB_UNMAP_NOTIFY: {
+      const auto &e = reinterpret_cast<const xcb_unmap_notify_event_t &>(event);
+      if (e.window == m_window) {
+        m_is_mapped = false;
+        update_hidden();
+      }
+      break;
+    }
     case XCB_MAP_NOTIFY: {
-      // The browser may create a window for its graphics output at any time.
       const auto &e = reinterpret_cast<const xcb_map_notify_event_t &>(event);
+      if (e.window == m_window) {
+        m_is_mapped = true;
+        update_hidden();
+      }
+      // The browser may create a window for its graphics output at any time.
       if (m_drag_window && e.event == m_page->content() &&
           e.window != e.event && e.window != m_drag_window) {
         m_x11.raise(m_drag_window);
@@ -856,10 +892,13 @@ public:
     case XCB_PROPERTY_NOTIFY: {
       const auto &e =
           reinterpret_cast<const xcb_property_notify_event_t &>(event);
-      if (e.window == m_window && e.atom == m_x11.atom("_NET_WM_STATE") &&
-          read_state()) {
-        layout();
-        m_handlers.on_state_changed();
+      if (e.window == m_window && e.atom == m_x11.atom("_NET_WM_STATE")) {
+        auto has_changed = read_state();
+        update_hidden();
+        if (has_changed) {
+          layout();
+          m_handlers.on_state_changed();
+        }
       }
       break;
     }
@@ -912,7 +951,13 @@ private:
       m_width = geometry->width;
       m_height = geometry->height;
     }
+    auto attributes =
+        x11_connection::make_reply(xcb_get_window_attributes_reply(
+            m_x11.get(), xcb_get_window_attributes(m_x11.get(), m_window),
+            nullptr));
+    m_is_mapped = attributes && attributes->map_state != XCB_MAP_STATE_UNMAPPED;
     read_state();
+    m_was_hidden = is_hidden();
   }
 
   void create(const std::string &app_name) {
@@ -1087,7 +1132,23 @@ private:
         is_maximized != m_is_maximized || is_fullscreen != m_is_fullscreen;
     m_is_maximized = is_maximized;
     m_is_fullscreen = is_fullscreen;
+    m_is_minimized = has("_NET_WM_STATE_HIDDEN");
     return changed;
+  }
+
+  bool is_hidden() const { return !m_is_mapped || m_is_minimized; }
+
+  void update_hidden() {
+    if (is_hidden() == m_was_hidden) {
+      return;
+    }
+    m_was_hidden = is_hidden();
+    if (m_page) {
+      m_page->set_main_window_hidden(m_was_hidden);
+    }
+    for (auto *view : m_views) {
+      view->set_main_window_hidden(m_was_hidden);
+    }
   }
 
   x11_container *find_container(xcb_window_t window) const {
@@ -1212,6 +1273,9 @@ private:
   int m_page_top{};
   bool m_is_maximized{};
   bool m_is_fullscreen{};
+  bool m_is_minimized{};
+  bool m_is_mapped{};
+  bool m_was_hidden{true};
   std::unique_ptr<x11_container> m_page;
   std::vector<x11_container *> m_views;
   x11_container *m_focused{};
