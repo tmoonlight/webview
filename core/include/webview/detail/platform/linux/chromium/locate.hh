@@ -258,6 +258,8 @@ inline std::vector<installation> locate(const locate_options &options) {
   add_command(options.root + "/opt/brave.com/brave/brave-browser",
               "brave-browser");
   add_command(options.root + "/opt/vivaldi/vivaldi", "vivaldi");
+  // The command is only called "browser" so don't search for that.
+  add_command(options.root + "/usr/share/browser/browser", "deepin-browser");
 
   std::vector<std::string> flatpak_dirs;
   if (!options.data_home.empty()) {

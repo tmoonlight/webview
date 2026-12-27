@@ -254,6 +254,13 @@ TEST_CASE("Ensure that Chromium-based browsers can be located") {
   REQUIRE(found[2].name == "com.google.Chrome");
   REQUIRE(found[2].format == package_format::flatpak);
 
+  // Deepin's browser is only used if there is no other native one.
+  create("/usr/share/browser/browser", "", 0755);
+  found = locate(options);
+  REQUIRE(found.size() == 4);
+  REQUIRE(found[1].name == "deepin-browser");
+  REQUIRE(std::remove((root + "/usr/share/browser/browser").c_str()) == 0);
+
   // Directories in PATH are searched before the others, but not relative ones.
   create("/custom/chromium", "", 0755);
   options.path = "custom::" + root + "/custom";
