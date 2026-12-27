@@ -1,6 +1,6 @@
 # chromium-demo (Linux x64)
 
-`examples/chromium.cc` 的编译结果,来自 `chromium-backend` 分支的提交 `79ff2b6`。
+`examples/chromium.cc` 的编译结果,来自 `chromium-backend` 分支的提交 `750dea7`。
 用已安装的 Chromium 系浏览器显示一个无边框窗口,右侧是内嵌的浏览器。
 
 ```bash
