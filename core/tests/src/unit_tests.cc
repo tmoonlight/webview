@@ -202,3 +202,99 @@ TEST_CASE("Ensure that narrow/wide string conversion works on Windows") {
   REQUIRE(narrow_string(std::wstring(2, L'\0')) == std::string(2, '\0'));
 }
 #endif
+
+#ifdef WEBVIEW_CHROMIUM
+#include <cstdlib>
+#include <fstream>
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+TEST_CASE("Ensure that Chromium-based browsers can be located") {
+  using namespace webview::detail::chromium;
+
+  std::string root{"/tmp/webview_test_XXXXXX"};
+  REQUIRE(mkdtemp(&root[0]) != nullptr);
+  auto create = [&](const std::string &path, const std::string &content,
+                    mode_t mode) {
+    REQUIRE(create_directories(root + path.substr(0, path.rfind('/'))));
+    std::ofstream{root + path} << content;
+    chmod((root + path).c_str(), mode);
+  };
+  locate_options options;
+  options.root = root;
+  options.data_home = root + "/home/.local/share";
+
+  // Nothing is installed.
+  REQUIRE(locate(options).empty());
+
+  create("/usr/bin/snap", "", 0755);
+  create("/snap/bin/.keep", "", 0644);
+  REQUIRE(symlink((root + "/usr/bin/snap").c_str(),
+                  (root + "/snap/bin/chromium").c_str()) == 0);
+  // Ubuntu's launcher for the snap should be ignored.
+  create("/usr/bin/chromium-browser",
+         "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n", 0755);
+  create("/home/.local/share/flatpak/exports/bin/com.google.Chrome", "", 0755);
+  create("/opt/google/chrome/google-chrome", "", 0755);
+  // Not executable.
+  create("/usr/bin/microsoft-edge", "", 0644);
+  // The same browser with multiple names.
+  REQUIRE(symlink((root + "/opt/google/chrome/google-chrome").c_str(),
+                  (root + "/usr/bin/google-chrome-stable").c_str()) == 0);
+  REQUIRE(symlink((root + "/opt/google/chrome/google-chrome").c_str(),
+                  (root + "/usr/bin/google-chrome").c_str()) == 0);
+
+  auto found = locate(options);
+  REQUIRE(found.size() == 3);
+  REQUIRE(found[0].executable == root + "/usr/bin/google-chrome-stable");
+  REQUIRE(found[0].format == package_format::native);
+  REQUIRE(found[1].executable == root + "/snap/bin/chromium");
+  REQUIRE(found[1].format == package_format::snap);
+  REQUIRE(found[2].name == "com.google.Chrome");
+  REQUIRE(found[2].format == package_format::flatpak);
+
+  // Directories in PATH are searched before the others, but not relative ones.
+  create("/custom/chromium", "", 0755);
+  options.path = "custom::" + root + "/custom";
+  found = locate(options);
+  REQUIRE(found.size() == 4);
+  REQUIRE(found[0].executable == root + "/custom/chromium");
+
+  // Only the requested browser should be used.
+  options.override_executable = "chromium";
+  found = locate(options);
+  REQUIRE(found.size() == 1);
+  REQUIRE(found[0].executable == root + "/custom/chromium");
+  options.override_executable = root + "/snap/bin/chromium";
+  found = locate(options);
+  REQUIRE(found.size() == 1);
+  REQUIRE(found[0].format == package_format::snap);
+  options.override_executable = root + "/missing";
+  REQUIRE(locate(options).empty());
+
+  REQUIRE(std::system(("rm -r " + root).c_str()) == 0);
+}
+
+TEST_CASE("Ensure that user data directories aren't shared") {
+  using webview::detail::chromium::user_data_directory;
+
+  std::string root{"/tmp/webview_test_XXXXXX"};
+  REQUIRE(mkdtemp(&root[0]) != nullptr);
+  {
+    user_data_directory first;
+    user_data_directory second;
+    REQUIRE(first.acquire(root + "/a/b"));
+    REQUIRE(second.acquire(root + "/a/b"));
+    REQUIRE(first.path() != second.path());
+    auto path = first.path();
+    first.release();
+    REQUIRE(second.path() != path);
+    REQUIRE(first.acquire(root + "/a/b"));
+    REQUIRE(first.path() == path);
+    REQUIRE(!first.acquire("relative"));
+    REQUIRE(!first.acquire(""));
+  }
+  REQUIRE(std::system(("rm -r " + root).c_str()) == 0);
+}
+#endif

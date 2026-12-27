@@ -16,7 +16,7 @@ It supports two-way JavaScript bindings (to call JavaScript from C/C++ and to ca
 
 Platform | Technologies
 -------- | ------------
-Linux    | [GTK][gtk], [WebKitGTK][webkitgtk]
+Linux    | [GTK][gtk], [WebKitGTK][webkitgtk]; or an [installed Chromium-based browser](#chromium-backend)
 macOS    | Cocoa, [WebKit][webkit]
 Windows  | [Windows API][win32-api], [WebView2][ms-webview2]
 
@@ -297,6 +297,7 @@ Option                            | Description
 `WEBVIEW_STRICT_CHECKS`           | Make checks strict
 `WEBVIEW_STRICT_CLANG_FORMAT`     | Make clang-format check strict
 `WEBVIEW_STRICT_CLANG_TIDY`       | Make clang-tidy check strict
+`WEBVIEW_USE_CHROMIUM`            | Use the [Chromium backend](#chromium-backend) instead of WebKitGTK (Linux and BSD)
 `WEBVIEW_USE_COMPAT_MINGW`        | Use compatibility helper for MinGW
 `WEBVIEW_USE_STATIC_MSVC_RUNTIME` | Use static runtime library (MSVC)
 
@@ -347,6 +348,7 @@ Name                   | Description
 `WEBVIEW_GTK`          | Compile the GTK/WebKitGTK backend.
 `WEBVIEW_COCOA`        | Compile the Cocoa/WebKit backend.
 `WEBVIEW_EDGE`         | Compile the Win32/WebView2 backend.
+`WEBVIEW_CHROMIUM`     | Compile the Linux/Chromium backend.
 
 #### Windows-specific Options
 
@@ -354,6 +356,54 @@ Option                            | Description
 ------                            | -----------
 `WEBVIEW_MSWEBVIEW2_BUILTIN_IMPL` | Enables (`1`) or disables (`0`) the built-in implementation of the WebView2 loader. Enabling this avoids the need for `WebView2Loader.dll` but if the DLL is present then the DLL takes priority. This option is enabled by default.
 `WEBVIEW_MSWEBVIEW2_EXPLICIT_LINK`| Enables (`1`) or disables (`0`) explicit linking of `WebView2Loader.dll`. Enabling this avoids the need for import libraries (`*.lib`). This option is enabled by default if `WEBVIEW_MSWEBVIEW2_BUILTIN_IMPL` is enabled.
+
+## Chromium Backend
+
+On Linux, the library can use a Chromium-based browser that is already installed instead of WebKitGTK. The browser isn't bundled, and it's updated by the system. Build with `-DWEBVIEW_USE_CHROMIUM=ON`.
+
+Development packages on Debian: `apt install libglib2.0-dev libxcb1-dev libxcb-shape0-dev`
+
+The browser runs as a separate process with its own user data, so it doesn't affect the user's normal browser windows. It's controlled with the [Chrome DevTools Protocol][cdp] (CDP) through a pipe that other processes can't access.
+
+### Finding a Browser
+
+These are tried in order until one works:
+
+1. Distribution and vendor packages: Chromium, Google Chrome, Microsoft Edge, Brave, Vivaldi.
+2. The same browsers as snaps.
+3. The same browsers as flatpaks.
+
+Set `min_browser_version` in `chromium_options` to what your page needs because some distributions have old browsers. `webview::exception` is thrown with `WEBVIEW_ERROR_MISSING_DEPENDENCY` if there is no suitable browser.
+
+Environment variable             | Description
+----                             | -----------
+`WEBVIEW_CHROMIUM_EXECUTABLE`    | Use only this browser (path or command name).
+`WEBVIEW_CHROMIUM_ARGUMENTS`     | Additional arguments for the browser.
+`WEBVIEW_CHROMIUM_USER_DATA_DIR` | Where to store user data. The default is `~/.local/share/<app>/webview/<browser>`.
+
+### Additional Features
+
+These are available in C++ and require X11, or XWayland in the case of Wayland. See [`examples/chromium.cc`](examples/chromium.cc) for all of them in action.
+
+```cpp
+webview::detail::chromium_options options;
+options.min_browser_version = 111;
+options.frameless = true;
+webview::webview w(false, nullptr, options);
+```
+
+* **Windows without a title bar.** The page draws its own, and says where the window can be moved with `app-region: drag` and `app-region: no-drag` in CSS. Also add `-webkit-app-region` for old browsers.
+* **Browser views inside of the window** (`create_view()`), each with separate cookies and storage if you want. The page of the main window can show menus and dialogs on top of a view (`set_cutouts()`).
+* **Closing and hiding.** `set_close_handler()` can keep the application running when the user closes the window, and `hide()`/`show()` make it possible to use a tray icon.
+* **CDP.** `send_cdp_command()` gives access to everything else that the browser can do, for the window and for views.
+
+### Differences
+
+* Existing windows can't be used, and native handles aren't available.
+* `set_html()` is limited to about 1.5 MB.
+* Without X11, the browser's own window is used. Its title is the title of the page, and minimum and maximum sizes aren't supported.
+* The page can detect that the browser is controlled by an application (`navigator.webdriver`). Some websites may reject that.
+* When a page in a view opens a new window, the view shows that page instead. Use `set_new_window_handler()` to change that.
 
 ## MinGW-w64 Requirements
 
@@ -509,6 +559,7 @@ swig -c++ -ruby -outdir build/bindings/ruby -o build/bindings/ruby/ruby_wrap.cpp
 Code is distributed under MIT license, feel free to use it in your proprietary projects as well.
 
 [examples]:          https://github.com/webview/webview/tree/master/examples
+[cdp]:               https://chromedevtools.github.io/devtools-protocol/
 [gtk]:               https://gtk.org/
 [issues]:            https://github.com/webview/docs/issues
 [issues-new]:        https://github.com/webview/webview/issues/new

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional backend for Linux that uses an installed Chromium-based browser
+
 ### Fixed
 
 - Arguments of bound functions were lost if one of them had a DEL character

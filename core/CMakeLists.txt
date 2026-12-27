@@ -12,6 +12,10 @@ target_compile_features(webview_core_headers INTERFACE cxx_std_11)
 set_target_properties(webview_core_headers PROPERTIES
     EXPORT_NAME core)
 
+if(WEBVIEW_USE_CHROMIUM)
+    target_compile_definitions(webview_core_headers INTERFACE WEBVIEW_CHROMIUM)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows" AND WEBVIEW_USE_COMPAT_MINGW)
     target_link_libraries(webview_core_headers INTERFACE webview::compat_mingw)
 endif()

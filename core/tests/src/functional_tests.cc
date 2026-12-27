@@ -330,3 +330,177 @@ TEST_CASE("Text isn't changed by bindings") {
   w.run();
   REQUIRE(received == "[" + text + "]");
 }
+
+#ifdef WEBVIEW_CHROMIUM
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+
+using chromium_view_ptr = std::shared_ptr<webview::detail::chromium_view>;
+
+TEST_CASE("Frames can't use bindings") {
+  webview::webview w(false, nullptr);
+  int call_count{};
+  std::string result;
+  w.init("window.isTop = true");
+  w.bind("test", [&](const std::string & /*req*/) -> std::string {
+    ++call_count;
+    return "";
+  });
+  w.bind("done", [&](const std::string &req) -> std::string {
+    result = req;
+    w.terminate();
+    return "";
+  });
+  // Frames with the same origin are in the same process so the function added
+  // by CDP exists there.
+  w.set_html(R"html(<iframe id="f" srcdoc="<script>
+    const message = JSON.stringify({id: '1', method: 'test', params: []});
+    if (window.__webview_message__) __webview_message__(message);
+    parent.found = [typeof isTop, typeof test, typeof __webview__];
+  </script>"></iframe><script>
+    f.onload = () => done(found.join());
+  </script>)html");
+  w.run();
+  REQUIRE(result == R"(["undefined,undefined,undefined"])");
+  REQUIRE(call_count == 0);
+}
+
+TEST_CASE("Unsuitable browsers are rejected") {
+  webview::detail::chromium_options options;
+  options.min_browser_version = 9999;
+  std::string message;
+  try {
+    webview::webview w(false, nullptr, options);
+  } catch (const webview::exception &e) {
+    REQUIRE(e.error().code() == WEBVIEW_ERROR_MISSING_DEPENDENCY);
+    message = e.what();
+  }
+  REQUIRE(message.find("Too old (Chrome/") != std::string::npos);
+}
+
+TEST_CASE("Existing windows can't be used") {
+  int window{};
+  auto create = [&] { webview::webview w(false, &window); };
+  REQUIRE_THROW(webview::exception, create);
+}
+
+TEST_CASE("HTML that doesn't fit into a URL is rejected") {
+  webview::webview w(false, nullptr);
+  ASSERT_WEBVIEW_FAILED(
+      w.set_html(std::string(2 * 1024 * 1024, 'x')).error().code());
+  REQUIRE(w.set_html(std::string(1024 * 1024, 'x')).ok());
+}
+
+TEST_CASE("Closing the window can be prevented") {
+  webview::detail::chromium_options options;
+  options.use_x11 = true;
+  webview::webview w(false, nullptr, options);
+  REQUIRE(w.has_x11());
+  auto close_window = [&] {
+    // The same as what the window manager does
+    webview::detail::chromium::x11_connection x11;
+    REQUIRE(x11.open());
+    xcb_client_message_event_t event{};
+    event.response_type = XCB_CLIENT_MESSAGE;
+    event.format = 32;
+    event.window = w.x11_window();
+    event.type = x11.atom("WM_PROTOCOLS");
+    event.data.data32[0] = x11.atom("WM_DELETE_WINDOW");
+    xcb_send_event(x11.get(), 0, event.window, 0,
+                   reinterpret_cast<const char *>(&event));
+    // Wait until the server has processed the request before disconnecting.
+    x11.get_property(x11.root(), "_NET_SUPPORTED");
+  };
+  int count{};
+  w.set_close_handler([&] {
+    ++count;
+    w.dispatch(close_window);
+    return count < 3;
+  });
+  w.dispatch(close_window);
+  w.run();
+  REQUIRE(count == 3);
+  ASSERT_WEBVIEW_FAILED(w.navigate("about:blank").error().code());
+}
+
+static void test_views(const std::string &directory) {
+  setenv("WEBVIEW_CHROMIUM_USER_DATA_DIR", (directory + "/data").c_str(), 1);
+  std::ofstream{directory + "/test.html"} << "<title>view</title>";
+
+  webview::detail::chromium_options options;
+  options.frameless = true;
+  webview::webview w(false, nullptr, options);
+
+  using handler_t = std::function<void(const std::string &)>;
+  auto evaluate = [](const chromium_view_ptr &view, const std::string &js,
+                     const handler_t &handler) {
+    view->send_cdp_command(
+        "Runtime.evaluate",
+        "{\"expression\":" + webview::detail::json_escape(js) + "}",
+        [handler](const webview::detail::chromium::cdp_response &response) {
+          auto result =
+              webview::detail::json_parse(response.result, "result", 0);
+          handler(webview::detail::json_parse(result, "value", 0));
+        });
+  };
+
+  std::vector<chromium_view_ptr> views;
+  std::string other_name;
+  handler_t check_size = [&](const std::string &size) {
+    // It takes some time until the page knows its size.
+    if (size != "300,200") {
+      evaluate(views[1],
+               "[outerWidth * devicePixelRatio, "
+               "outerHeight * devicePixelRatio].join()",
+               check_size);
+      return;
+    }
+    // Views may be used by the application after they were closed.
+    views[1]->set_closed_handler([&] {
+      REQUIRE(views[1]->is_closed());
+      ASSERT_WEBVIEW_FAILED(views[1]->navigate("about:blank").error().code());
+      ASSERT_WEBVIEW_FAILED(views[1]->set_visible(true).error().code());
+      w.terminate();
+    });
+    views[1]->close();
+  };
+  auto on_loaded = [&] {
+    evaluate(views[0], "localStorage.name = 'first'", [&](const std::string &) {
+      evaluate(views[1], "'' + localStorage.name", [&](const std::string &r) {
+        other_name = r;
+        check_size("");
+      });
+    });
+  };
+  int loaded_count{};
+  for (const auto *profile : {"first", "second"}) {
+    webview::detail::chromium_view_options view_options;
+    view_options.profile = profile;
+    view_options.url = "file://" + directory + "/test.html";
+    auto created =
+        w.create_view(view_options, [&](const chromium_view_ptr &view) {
+          REQUIRE(view != nullptr);
+          views.push_back(view);
+          view->set_bounds(10, 20, 300, 200);
+          view->set_cutouts({{0, 0, 50, 50, 8}});
+          view->set_event_handler(
+              [&](const std::string &method, const std::string & /*params*/) {
+                if (method == "Page.loadEventFired" && ++loaded_count == 2) {
+                  on_loaded();
+                }
+              });
+        });
+    REQUIRE(created.ok());
+  }
+  w.run();
+  REQUIRE(other_name == "undefined");
+}
+
+TEST_CASE("Views have their own size and storage") {
+  std::string directory{"/tmp/webview_test_XXXXXX"};
+  REQUIRE(mkdtemp(&directory[0]) != nullptr);
+  test_views(directory);
+  REQUIRE(std::system(("rm -r " + directory).c_str()) == 0);
+}
+#endif
