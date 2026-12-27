@@ -13,6 +13,20 @@ TEST_CASE("Ensure that JSON parsing works") {
   // Valid UTF-8 with expected output
   REQUIRE(J(R"({"フー":"バー"})", "フー", -1) == "バー");
   REQUIRE(J(R"(["フー", "バー", "バズ"])", "", 2) == "バズ");
+  // Escaped characters
+  REQUIRE(J(R"(["\u0041\u00e6\u30d0\uD83D\uDE00!"])", "", 0) == "Aæバ😀!");
+  REQUIRE(J(R"(["a\u0000b"])", "", 0) == std::string("a\0b", 3));
+  // Unpaired surrogates become replacement characters
+  REQUIRE(J(R"(["\ud83d", "\ud83dx", "\ude00", "\ud83d\u0041"])", "", 0) ==
+          "\uFFFD");
+  REQUIRE(J(R"(["\ud83d", "\ud83dx", "\ude00", "\ud83d\u0041"])", "", 1) ==
+          "\uFFFDx");
+  REQUIRE(J(R"(["\ud83d", "\ud83dx", "\ude00", "\ud83d\u0041"])", "", 2) ==
+          "\uFFFD");
+  REQUIRE(J(R"(["\ud83d", "\ud83dx", "\ude00", "\ud83d\u0041"])", "", 3) ==
+          "\uFFFDA");
+  // DEL is a valid character
+  REQUIRE(J("[\"a\x7f\"]", "", 0) == "a\x7f");
   // Invalid input with valid output - should probably fail
   REQUIRE(J(R"({"foo":"bar")", "foo", -1) == "bar");
   // Valid input with other invalid parameters - should fail
@@ -28,6 +42,8 @@ TEST_CASE("Ensure that JSON parsing works") {
   REQUIRE(J(R"({"foo":{)", "foo", -1).empty());
   REQUIRE(J(R"({"foo":{")", "foo", -1).empty());
   REQUIRE(J(R"(}")", "foo", -1).empty());
+  REQUIRE(J(R"(["\u12"])", "", 0).empty());
+  REQUIRE(J(R"(["\u12G4"])", "", 0).empty());
   REQUIRE(J(R"({}}")", "foo", -1).empty());
   REQUIRE(J(R"("foo)", "foo", -1).empty());
   REQUIRE(J(R"(foo)", "foo", -1).empty());

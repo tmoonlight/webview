@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Arguments of bound functions were lost if one of them had a DEL character
+
 ## [0.12.0] - 2024-09-11
 
 ### Added

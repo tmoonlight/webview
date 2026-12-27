@@ -314,3 +314,19 @@ TEST_CASE("Bad C API usage without crash") {
   ASSERT_WEBVIEW_FAILED(webview_run(w));
   ASSERT_WEBVIEW_FAILED(webview_destroy(w));
 }
+
+TEST_CASE("Text isn't changed by bindings") {
+  // Includes characters outside of the BMP, control characters and DEL.
+  const std::string text = "\"a\\\\b \\\"q\\\" æ バズ 😀 \x7f \\n\"";
+  webview::webview w(false, nullptr);
+  std::string received;
+  w.bind("getText", [&](const std::string & /*req*/) { return text; });
+  w.bind("done", [&](const std::string &req) -> std::string {
+    received = req;
+    w.terminate();
+    return "";
+  });
+  w.set_html("<script>getText().then(t => done(t))</script>");
+  w.run();
+  REQUIRE(received == "[" + text + "]");
+}

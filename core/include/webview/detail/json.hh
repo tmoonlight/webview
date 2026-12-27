@@ -100,7 +100,7 @@ inline int json_parse_c(const char *s, size_t sz, const char *key, size_t keysz,
         return -1;
       } // fallthrough
     case JSON_STATE_STRING:
-      if (c < 32 || (c > 126 && c < 192)) {
+      if (c < 32 || (c > 127 && c < 192)) {
         return -1;
       } else if (c == '"') {
         action = JSON_ACTION_END;
@@ -249,6 +249,50 @@ inline std::string json_escape(const std::string &s, bool add_quotes = true) {
   return result;
 }
 
+// Decodes four hexadecimal digits. Returns -1 if there are invalid digits.
+inline int json_decode_hex4(const char *s) {
+  int value = 0;
+  for (int i = 0; i < 4; ++i) {
+    auto c = s[i];
+    int digit{};
+    if (c >= '0' && c <= '9') {
+      digit = c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+      digit = c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+      digit = c - 'A' + 10;
+    } else {
+      return -1;
+    }
+    value = value * 16 + digit;
+  }
+  return value;
+}
+
+// Encodes a code point as UTF-8. Returns the number of bytes (1-4).
+inline int json_encode_utf8(unsigned int code_point, char *out) {
+  if (code_point < 0x80) {
+    out[0] = static_cast<char>(code_point);
+    return 1;
+  }
+  if (code_point < 0x800) {
+    out[0] = static_cast<char>(0xc0 | (code_point >> 6));
+    out[1] = static_cast<char>(0x80 | (code_point & 0x3f));
+    return 2;
+  }
+  if (code_point < 0x10000) {
+    out[0] = static_cast<char>(0xe0 | (code_point >> 12));
+    out[1] = static_cast<char>(0x80 | ((code_point >> 6) & 0x3f));
+    out[2] = static_cast<char>(0x80 | (code_point & 0x3f));
+    return 3;
+  }
+  out[0] = static_cast<char>(0xf0 | (code_point >> 18));
+  out[1] = static_cast<char>(0x80 | ((code_point >> 12) & 0x3f));
+  out[2] = static_cast<char>(0x80 | ((code_point >> 6) & 0x3f));
+  out[3] = static_cast<char>(0x80 | (code_point & 0x3f));
+  return 4;
+}
+
 inline int json_unescape(const char *s, size_t n, char *out) {
   int r = 0;
   if (*s++ != '"') {
@@ -284,7 +328,42 @@ inline int json_unescape(const char *s, size_t n, char *out) {
       case '\"':
         c = '\"';
         break;
-      default: // TODO: support unicode decoding
+      case 'u': {
+        // Four digits followed by at least the closing quote
+        if (n < 6) {
+          return -1;
+        }
+        auto unit = json_decode_hex4(s + 1);
+        if (unit < 0) {
+          return -1;
+        }
+        s += 5;
+        n -= 5;
+        auto code_point = static_cast<unsigned int>(unit);
+        if (unit >= 0xd800 && unit <= 0xdfff) {
+          // Unpaired surrogates can't be represented in UTF-8.
+          code_point = 0xfffd;
+          if (unit < 0xdc00 && n >= 7 && s[0] == '\\' && s[1] == 'u') {
+            auto low = json_decode_hex4(s + 2);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+              code_point = 0x10000 +
+                           ((static_cast<unsigned int>(unit) - 0xd800) << 10) +
+                           (static_cast<unsigned int>(low) - 0xdc00);
+              s += 6;
+              n -= 6;
+            }
+          }
+        }
+        char bytes[4];
+        auto size = json_encode_utf8(code_point, bytes);
+        if (out != nullptr) {
+          memcpy(out, bytes, static_cast<size_t>(size));
+          out += size;
+        }
+        r += size;
+        continue;
+      }
+      default:
         return -1;
       }
     }
