@@ -58,6 +58,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -315,9 +316,15 @@ private:
 /// @ref x11_takeover) but it would be visible for a moment. Compositing window
 /// managers may also end up redirecting the output of the window, and then
 /// nothing is visible anymore.
+///
+/// Also makes sure that windows opened by pages are never seen. The browser
+/// always creates them, so we can only close them afterwards. They would
+/// otherwise appear for a moment and take away the keyboard focus.
 class x11_catcher {
 public:
-  explicit x11_catcher(x11_connection &x11) : m_x11(x11) {}
+  /// @param app_name Second part of the browser's WM_CLASS.
+  x11_catcher(x11_connection &x11, std::string app_name)
+      : m_x11(x11), m_app_name(std::move(app_name)) {}
 
   x11_catcher(const x11_catcher &) = delete;
   x11_catcher &operator=(const x11_catcher &) = delete;
@@ -348,13 +355,25 @@ public:
   /// Must be called when the window was taken or isn't needed anymore.
   void remove(const std::string &text) { m_windows.erase(text); }
 
+  /// Must be called for our own window. There is only one set of events that we
+  /// can receive from a window, and it's used by @ref x11_main_window.
+  void ignore(xcb_window_t window) { m_ignored = window; }
+
+  /// Keeps windows hidden that are opened by the page in a window that was found
+  /// with the text. Those have the same WM_CLASS.
+  void hide_popups_of(const std::string &text) { m_openers.insert(text); }
+
+  /// Keeps normal browser windows hidden, i.e. those that aren't popups. There
+  /// is no way to tell who has opened them.
+  void hide_browser_windows() { m_is_hiding_browser_windows = true; }
+
   void handle_event(const xcb_generic_event_t &event) {
     switch (event.response_type & 0x7f) {
     case XCB_CREATE_NOTIFY: {
       const auto &e =
           reinterpret_cast<const xcb_create_notify_event_t &>(event);
-      if (!m_windows.empty() && e.parent == m_x11.root() &&
-          !e.override_redirect) {
+      if (e.parent == m_x11.root() && !e.override_redirect &&
+          e.window != m_ignored) {
         // WM_CLASS isn't necessarily set yet.
         select(e.window, XCB_EVENT_MASK_PROPERTY_CHANGE);
         check(e.window);
@@ -364,7 +383,8 @@ public:
     case XCB_PROPERTY_NOTIFY: {
       const auto &e =
           reinterpret_cast<const xcb_property_notify_event_t &>(event);
-      if (!m_windows.empty() && e.atom == XCB_ATOM_WM_CLASS) {
+      if (e.window != m_ignored && (e.atom == XCB_ATOM_WM_CLASS ||
+                                    e.atom == m_x11.atom("WM_WINDOW_ROLE"))) {
         check(e.window);
       }
       break;
@@ -380,15 +400,37 @@ private:
     if (name.empty()) {
       return;
     }
+    auto contains = [&](const std::string &text) {
+      return std::search(name.begin(), name.end(), text.begin(), text.end()) !=
+             name.end();
+    };
     for (auto &entry : m_windows) {
-      if (!entry.second &&
-          std::search(name.begin(), name.end(), entry.first.begin(),
-                      entry.first.end()) != name.end()) {
-        xcb_reparent_window(m_x11.get(), window, m_holder, 0, 0);
+      if (!entry.second && contains(entry.first)) {
         entry.second = window;
-        break;
+        hold(window);
+        return;
       }
     }
+    if (std::any_of(m_openers.begin(), m_openers.end(), contains)) {
+      hold(window);
+      return;
+    }
+    if (m_is_hiding_browser_windows &&
+        contains(std::string(1, '\0') + m_app_name)) {
+      auto role = m_x11.get_property(window, "WM_WINDOW_ROLE");
+      if (role.empty()) {
+        return; // It's set after WM_CLASS.
+      }
+      if (std::string(role.data(), role.size()) == "browser") {
+        hold(window);
+        return;
+      }
+    }
+    select(window, XCB_EVENT_MASK_NO_EVENT);
+  }
+
+  void hold(xcb_window_t window) const {
+    xcb_reparent_window(m_x11.get(), window, m_holder, 0, 0);
     select(window, XCB_EVENT_MASK_NO_EVENT);
   }
 
@@ -402,6 +444,10 @@ private:
   // Windows stay in here, invisibly, until they are put into a container.
   xcb_window_t m_holder{};
   std::map<std::string, xcb_window_t> m_windows;
+  xcb_window_t m_ignored{};
+  std::string m_app_name;
+  std::set<std::string> m_openers;
+  bool m_is_hiding_browser_windows{};
 };
 
 /// Makes the window manager forget about a browser window. That has to be done

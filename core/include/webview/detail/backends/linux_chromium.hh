@@ -339,6 +339,10 @@ public:
   /// window, instead of opening one. Requires X11.
   void set_new_window_handler(std::function<void(const std::string &)> f) {
     m_on_new_window = std::move(f);
+    if (m_on_new_window && m_catcher) {
+      m_catcher->hide_browser_windows();
+      m_catcher->hide_popups_of(m_window_name);
+    }
   }
 
   /// Receives Chrome DevTools Protocol events from the page.
@@ -806,7 +810,7 @@ private:
   void expect_window(const std::string &title) {
     if (m_x11.is_open()) {
       if (!m_catcher) {
-        m_catcher.reset(new chromium::x11_catcher{m_x11});
+        m_catcher.reset(new chromium::x11_catcher{m_x11, get_app_name()});
       }
       m_catcher->add(title);
     }
@@ -850,6 +854,7 @@ private:
       g_usleep(2000);
     }
     auto window = takeover->window();
+    m_window_name = title;
     xcb_window_t existing_window{};
     if (m_options.get_window) {
       existing_window = m_options.get_window();
@@ -873,6 +878,7 @@ private:
            }
          },
          [this](int x, int y, int button) { click_page(x, y, button); }}});
+    m_catcher->ignore(m_window->window());
     m_window->set_page(window);
     auto scale = m_cdp.call("Runtime.evaluate",
                             "{\"expression\":\"String(devicePixelRatio)\"}",
@@ -1314,6 +1320,7 @@ private:
     view.m_window = m_window.get();
     m_window->add_view(view.m_container.get());
     m_views.push_back(pending.view);
+    m_catcher->hide_popups_of(pending.secret);
     return true;
   }
 
@@ -1598,6 +1605,7 @@ private:
   std::string m_browser_version;
   std::string m_target_id;
   std::string m_session_id;
+  std::string m_window_name;
   std::string m_secret;
   int m_window_id{};
   guint m_source{};
