@@ -71,6 +71,7 @@
 #include <cstdio>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -111,7 +112,8 @@ struct chromium_options {
 
   /// Ignore the browser's own keyboard shortcuts, such as Ctrl+W, unless the
   /// page handles them. Common shortcuts for editing text still work. Those for
-  /// developer tools also do if debugging is enabled. Doesn't affect views.
+  /// developer tools also do if debugging is enabled. Views have their own
+  /// option.
   bool disable_browser_shortcuts{};
 
   /// Use X11 (XWayland in the case of Wayland) and put the browser into a window
@@ -151,9 +153,6 @@ public:
     }
     if (m_options.use_x11 || m_options.frameless || m_options.get_window) {
       m_x11.open();
-    }
-    if (m_options.disable_browser_shortcuts) {
-      m_frame_script = create_shortcuts_script(debug);
     }
     start_browser(debug);
     on_window_created();
@@ -210,6 +209,9 @@ public:
 
   /// Product name and version, e.g. "Chrome/136.0.7103.59".
   const std::string &browser_version() const { return m_browser_version; }
+
+  /// Directory that contains the profiles.
+  const std::string &user_data_path() const { return m_user_data.path(); }
 
   /// Identifies the window in commands such as @c Browser.setWindowBounds.
   int browser_window_id() const { return m_window_id; }
@@ -365,9 +367,9 @@ public:
     // start another process with the same user data then that will tell the
     // first process to create a window, and exit.
     auto arguments = create_arguments(get_app_name(), pending.secret);
-    if (!options.profile.empty()) {
-      arguments.push_back("--profile-directory=" + options.profile);
-    }
+    auto profile = options.profile.empty() ? default_profile : options.profile;
+    chromium::create_preferences(m_user_data.path(), profile);
+    arguments.push_back("--profile-directory=" + profile);
     arguments.emplace_back("--window-size=1,1");
     if (!spawn(m_browser.executable, arguments)) {
       forget_window(pending.secret);
@@ -635,8 +637,12 @@ private:
       return "Unable to create user data directory";
     }
     // The browser works without these, too.
-    chromium::create_preferences(m_user_data.path());
+    chromium::create_preferences(m_user_data.path(), default_profile);
     auto arguments = create_arguments(app_name, title);
+    // The browser would otherwise continue with the one that was used last,
+    // which may be that of a view.
+    arguments.emplace_back(std::string{"--profile-directory="} +
+                           default_profile);
     arguments.emplace_back("--remote-debugging-pipe");
     if (!m_process.start(browser.executable, arguments, m_user_data.lock_fd(),
                          debug)) {
@@ -671,7 +677,7 @@ private:
         g_usleep(5000);
       }
     }
-    auto error = attach_to_page();
+    auto error = attach_to_page(debug);
     if (error.empty() && m_x11.is_open()) {
       error = find_window(title);
     }
@@ -741,7 +747,7 @@ private:
     }
   }
 
-  std::string attach_to_page() {
+  std::string attach_to_page(bool debug) {
     auto target = "\"targetId\":" + json_escape(m_target_id);
     auto attached =
         m_cdp.call("Target.attachToTarget", "{" + target + ",\"flatten\":true}",
@@ -753,7 +759,9 @@ private:
     m_cdp.send("Page.enable", {}, m_session_id, {});
     // Bindings only work while this is enabled.
     m_cdp.send("Runtime.enable", {}, m_session_id, {});
-    add_frame_script(m_session_id);
+    if (m_options.disable_browser_shortcuts) {
+      add_frame_script(m_session_id, create_shortcuts_script(debug));
+    }
     m_secret = create_secret();
     for (const auto *name :
          {message_function_name, window_message_function_name}) {
@@ -781,12 +789,11 @@ private:
   // Unlike user scripts, this script runs in all frames, but can't be seen by
   // pages because it runs in its own world. Browsers may put a frame into a
   // separate process, and that then counts as a separate target.
-  void add_frame_script(const std::string &session_id) {
-    if (m_frame_script.empty()) {
-      return;
-    }
+  void add_frame_script(const std::string &session_id,
+                        const std::string &script) {
+    m_frame_scripts[session_id] = script;
     m_cdp.send("Page.addScriptToEvaluateOnNewDocument",
-               "{\"source\":" + json_escape(m_frame_script) +
+               "{\"source\":" + json_escape(script) +
                    ",\"worldName\":\"webview\",\"runImmediately\":true}",
                session_id, {});
     m_cdp.send("Target.setAutoAttach",
@@ -1320,7 +1327,7 @@ private:
     for (auto &pending : m_pending_views) {
       if (pending.view->m_target_id.empty() &&
           url.find(pending.secret) != std::string::npos) {
-        attach_view(pending.view, id);
+        attach_view(pending, id);
         return;
       }
     }
@@ -1341,20 +1348,26 @@ private:
                        });
   }
 
-  void attach_view(const std::shared_ptr<chromium_view> &view,
-                   const std::string &target_id) {
+  void attach_view(const pending_view &pending, const std::string &target_id) {
+    auto view = pending.view;
     view->m_cdp = &m_cdp;
     view->m_target_id = target_id;
+    auto disable_shortcuts = pending.options.disable_browser_shortcuts;
     std::weak_ptr<chromium_view> weak_view = view;
-    m_cdp.send("Target.attachToTarget",
-               "{\"targetId\":" + json_escape(target_id) + ",\"flatten\":true}",
-               {}, [weak_view](const chromium::cdp_response &response) {
-                 if (auto view = weak_view.lock()) {
-                   view->m_session_id =
-                       json_parse(response.result, "sessionId", 0);
-                   view->send_cdp_command("Page.enable");
-                 }
-               });
+    m_cdp.send(
+        "Target.attachToTarget",
+        "{\"targetId\":" + json_escape(target_id) + ",\"flatten\":true}", {},
+        [this, weak_view,
+         disable_shortcuts](const chromium::cdp_response &response) {
+          if (auto view = weak_view.lock()) {
+            view->m_session_id = json_parse(response.result, "sessionId", 0);
+            view->send_cdp_command("Page.enable");
+            if (disable_shortcuts) {
+              add_frame_script(view->m_session_id,
+                               create_shortcuts_script(true));
+            }
+          }
+        });
   }
 
   // The browser may ignore us if we navigate while it's still loading the
@@ -1428,12 +1441,17 @@ private:
                 const std::string &session_id) {
     if (method == "Target.attachedToTarget") {
       auto target = json_parse(params, "targetInfo", 0);
-      if (json_parse(target, "type", 0) == "iframe") {
+      auto script = m_frame_scripts.find(session_id);
+      if (script != m_frame_scripts.end() &&
+          json_parse(target, "type", 0) == "iframe") {
         auto frame_session_id = json_parse(params, "sessionId", 0);
         m_cdp.send("Page.enable", {}, frame_session_id, {});
-        add_frame_script(frame_session_id);
+        add_frame_script(frame_session_id, script->second);
       }
       return;
+    }
+    if (method == "Target.detachedFromTarget") {
+      m_frame_scripts.erase(json_parse(params, "sessionId", 0));
     }
     if (!session_id.empty() && session_id != m_session_id) {
       auto views = m_views;
@@ -1465,6 +1483,14 @@ private:
     } else if (method == "Target.targetCreated" ||
                method == "Target.targetInfoChanged") {
       on_target_changed(params, method == "Target.targetCreated");
+    } else if (method == "Target.targetCrashed") {
+      auto id = json_parse(params, "targetId", 0);
+      auto views = m_views;
+      for (const auto &view : views) {
+        if (view->m_target_id == id) {
+          view->handle_event(method, params);
+        }
+      }
     } else if (method == "Runtime.consoleAPICalled") {
       // The browser keeps logged objects alive until we discard them.
       constexpr const int max_console_entries = 100;
@@ -1559,6 +1585,7 @@ private:
     }
   }
 
+  static constexpr const char *default_profile = "Default";
   static constexpr const char *message_function_name = "__webview_message__";
   static constexpr const char *window_message_function_name =
       "__webview_window_message__";
@@ -1595,7 +1622,7 @@ private:
   std::list<std::string> m_user_scripts;
   std::string m_title_script;
   std::string m_window_script;
-  std::string m_frame_script;
+  std::map<std::string, std::string> m_frame_scripts;
   std::vector<std::string> m_registered_scripts;
   unsigned long m_last_user_script_id{};
   int m_pending_script_count{};

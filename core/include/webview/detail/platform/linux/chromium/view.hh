@@ -54,6 +54,9 @@ struct chromium_view_options {
   /// Views with different profile names don't share cookies and other data.
   /// Uses the same profile as the main window if empty.
   std::string profile;
+  /// See @ref chromium_options::disable_browser_shortcuts. Shortcuts for
+  /// developer tools always work.
+  bool disable_browser_shortcuts{};
 };
 
 /// A browser view inside of the main window. See
@@ -62,7 +65,7 @@ struct chromium_view_options {
 /// It's a separate native window so it always covers the page of the main
 /// window, except where there are cutouts. Everything must be called from the
 /// main/GUI thread. All coordinates are in device pixels.
-class chromium_view {
+class chromium_view : public std::enable_shared_from_this<chromium_view> {
 public:
   using event_handler_t =
       std::function<void(const std::string &method, const std::string &params)>;
@@ -86,7 +89,7 @@ public:
   /// Sets the position relative to the top left corner of the main page.
   noresult set_bounds(int x, int y, int width, int height) {
     return with_container([&](chromium::x11_container &container) {
-      container.set_bounds({x, y, width, height, 0});
+      container.set_bounds({x, y, width, height});
     });
   }
 
@@ -96,9 +99,16 @@ public:
     });
   }
 
+  /// Lets the page draw even though it isn't visible, e.g. for a screenshot.
+  noresult set_drawing_while_hidden(bool enabled) {
+    return with_container([&](chromium::x11_container &container) {
+      container.set_drawing_while_hidden(enabled);
+    });
+  }
+
   /// Sets areas where the main page should be visible, such as menus and
   /// dialogs. Relative to the top left corner of the view.
-  noresult set_cutouts(const std::vector<chromium::rectangle> &cutouts) {
+  noresult set_cutouts(const std::vector<chromium::cutout> &cutouts) {
     return with_container([&](chromium::x11_container &container) {
       container.set_cutouts(cutouts);
     });
@@ -118,6 +128,26 @@ public:
     });
   }
 
+  /// Shows the developer tools for this page in a window of their own.
+  noresult open_devtools() {
+    if (!m_cdp) {
+      return error_info{WEBVIEW_ERROR_INVALID_STATE, "View is closed"};
+    }
+    std::weak_ptr<chromium_view> weak_view = shared_from_this();
+    m_cdp->send("Target.openDevTools",
+                "{\"targetId\":" + json_escape(m_target_id) + "}", {},
+                [weak_view](const chromium::cdp_response &response) {
+                  auto view = weak_view.lock();
+                  if (!response.ok && view && view->m_container) {
+                    // Older browsers don't have this command.
+                    constexpr const xcb_keysym_t f12 = 0xffc9;
+                    view->focus();
+                    view->m_container->press_key(f12);
+                  }
+                });
+    return {};
+  }
+
   void close() {
     if (m_cdp) {
       m_cdp->send("Target.closeTarget",
@@ -127,8 +157,12 @@ public:
 
   bool is_closed() const { return !m_cdp; }
 
+  /// Identifies the page in commands such as @c Target.getTargetInfo.
+  const std::string &target_id() const { return m_target_id; }
+
   /// Receives Chrome DevTools Protocol events from the page in this view. The
-  /// @c Page domain is enabled by default.
+  /// @c Page domain is enabled by default. Also receives
+  /// @c Target.targetCrashed.
   void set_event_handler(event_handler_t handler) {
     m_on_event = std::move(handler);
   }

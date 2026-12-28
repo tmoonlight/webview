@@ -91,10 +91,14 @@ inline std::string get_user_data_root(const installation &browser,
 /// Turns off features that would show messages on top of the page: offers to
 /// translate it, to save passwords, and to fill in addresses and cards.
 ///
+/// Also makes developer tools open in a window of their own because there may not
+/// be enough space next to the page.
+///
 /// There are no reliable browser arguments for that. Settings that exist already
 /// aren't changed.
-inline bool create_preferences(const std::string &user_data_dir) {
-  auto profile = user_data_dir + "/Default";
+inline bool create_preferences(const std::string &user_data_dir,
+                               const std::string &profile_name) {
+  auto profile = user_data_dir + "/" + profile_name;
   auto path = profile + "/Preferences";
   if (::access(path.c_str(), F_OK) == 0) {
     return true;
@@ -108,7 +112,9 @@ inline bool create_preferences(const std::string &user_data_dir) {
           "\"credentials_enable_autosignin\":false,"
           "\"profile\":{\"password_manager_enabled\":false},"
           "\"autofill\":{\"profile_enabled\":false,"
-          "\"credit_card_enabled\":false}}";
+          "\"credit_card_enabled\":false},"
+          "\"devtools\":{\"preferences\":{"
+          "\"currentDockState\":\"\\\"undocked\\\"\"}}}";
   return static_cast<bool>(file.flush());
 }
 

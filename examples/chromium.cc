@@ -247,10 +247,10 @@ struct app {
       }
       auto is_active = item.first == json_parse(req, "", 0);
       if (is_active) {
-        std::vector<webview::detail::chromium::rectangle> cutouts;
+        std::vector<webview::detail::chromium::cutout> cutouts;
         if (!json_parse(req, "", 5).empty()) {
           cutouts.push_back(
-              {number(5), number(6), number(7), number(8), number(9)});
+              {{number(5), number(6), number(7), number(8)}, number(9), 0});
         }
         item.second->set_bounds(number(1), number(2), number(3), number(4));
         item.second->set_cutouts(cutouts);

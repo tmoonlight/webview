@@ -76,8 +76,15 @@ struct rectangle {
   int y;
   int width;
   int height;
-  /// Corner radius.
-  int radius;
+};
+
+/// Area of a view where the main page is visible instead.
+struct cutout {
+  rectangle area;
+  int corner_radius;
+  /// Corners that aren't rounded, starting with 1 for the top left corner and
+  /// continuing clockwise with 2, 4 and 8.
+  int square_corners;
 };
 
 /// Shares its connection with all of the classes below.
@@ -260,6 +267,39 @@ public:
                          &mode);
   }
 
+  /// Presses and releases a key in a window, even if the window doesn't have
+  /// keyboard focus.
+  void press_key(xcb_window_t window, xcb_keysym_t key) {
+    const auto *setup = xcb_get_setup(m_connection);
+    auto first = setup->min_keycode;
+    auto count = static_cast<std::uint8_t>(setup->max_keycode - first + 1);
+    auto mapping = make_reply(xcb_get_keyboard_mapping_reply(
+        m_connection, xcb_get_keyboard_mapping(m_connection, first, count),
+        nullptr));
+    if (!mapping || !mapping->keysyms_per_keycode) {
+      return;
+    }
+    const auto *begin = xcb_get_keyboard_mapping_keysyms(mapping.get());
+    const auto *end =
+        begin + xcb_get_keyboard_mapping_keysyms_length(mapping.get());
+    const auto *found = std::find(begin, end, key);
+    if (found == end) {
+      return;
+    }
+    xcb_key_press_event_t event{};
+    event.detail = static_cast<xcb_keycode_t>(
+        first + (found - begin) / mapping->keysyms_per_keycode);
+    event.root = m_root;
+    event.event = window;
+    event.same_screen = 1;
+    for (auto type : {XCB_KEY_PRESS, XCB_KEY_RELEASE}) {
+      event.response_type = static_cast<std::uint8_t>(type);
+      xcb_send_event(m_connection, 0, window, XCB_EVENT_MASK_NO_EVENT,
+                     reinterpret_cast<const char *>(&event));
+    }
+    flush();
+  }
+
 private:
   xcb_connection_t *m_connection{};
   xcb_window_t m_root{};
@@ -295,7 +335,8 @@ public:
                         XCB_CW_OVERRIDE_REDIRECT, &override_redirect);
     }
     m_windows[text] = XCB_WINDOW_NONE;
-    watch(XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY);
+    // Not undone because containers need these events, too.
+    select(m_x11.root(), XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY);
   }
 
   /// Returns the window, or zero if there is none (yet).
@@ -305,12 +346,7 @@ public:
   }
 
   /// Must be called when the window was taken or isn't needed anymore.
-  void remove(const std::string &text) {
-    m_windows.erase(text);
-    if (m_windows.empty()) {
-      watch(XCB_EVENT_MASK_NO_EVENT);
-    }
-  }
+  void remove(const std::string &text) { m_windows.erase(text); }
 
   void handle_event(const xcb_generic_event_t &event) {
     switch (event.response_type & 0x7f) {
@@ -355,8 +391,6 @@ private:
     }
     select(window, XCB_EVENT_MASK_NO_EVENT);
   }
-
-  void watch(std::uint32_t events) const { select(m_x11.root(), events); }
 
   void select(xcb_window_t window, std::uint32_t events) const {
     xcb_change_window_attributes(m_x11.get(), window, XCB_CW_EVENT_MASK,
@@ -478,12 +512,20 @@ public:
     }
     x -= m_bounds.x;
     y -= m_bounds.y;
-    return std::none_of(m_cutouts.begin(), m_cutouts.end(), is_inside);
+    return std::none_of(m_cutouts.begin(), m_cutouts.end(),
+                        [&](const cutout &c) { return is_inside(c.area); });
   }
 
   void set_visible(bool visible) {
     m_is_visible = visible;
     update_visibility();
+  }
+
+  /// Lets the page draw even though the user can't see it.
+  void set_drawing_while_hidden(bool enabled) {
+    m_is_drawing_while_hidden = enabled;
+    update_browser_state();
+    m_x11.flush();
   }
 
   /// Tells the browser whether the main window is hidden or minimized. Pages can
@@ -496,7 +538,7 @@ public:
 
   /// Areas where the windows below should be visible instead of the content,
   /// relative to the container.
-  void set_cutouts(const std::vector<rectangle> &cutouts) {
+  void set_cutouts(const std::vector<cutout> &cutouts) {
     m_cutouts = cutouts;
     update_shape();
     m_x11.flush();
@@ -515,15 +557,46 @@ public:
     m_x11.flush();
   }
 
+  void press_key(xcb_keysym_t key) { m_x11.press_key(m_content, key); }
+
+  bool is_fullscreen() const { return m_is_fullscreen; }
+
+  /// Tells the browser whether its window fills the screen. A page that asked
+  /// for that then fills the container instead of its normal place.
+  void set_fullscreen(bool fullscreen) {
+    m_is_fullscreen = fullscreen;
+    update_browser_state();
+    // The browser has already assumed that its window is as large as the screen.
+    send_geometry();
+    m_x11.flush();
+  }
+
+  /// Sets a function that is called before that when the page asks for it.
+  void set_fullscreen_handler(std::function<void(bool)> handler) {
+    m_on_fullscreen = std::move(handler);
+  }
+
   void handle_event(const xcb_generic_event_t &event) {
-    if ((event.response_type & 0x7f) != XCB_REPARENT_NOTIFY) {
-      return;
+    switch (event.response_type & 0x7f) {
+    case XCB_REPARENT_NOTIFY: {
+      const auto &e =
+          reinterpret_cast<const xcb_reparent_notify_event_t &>(event);
+      // The window manager may still have been busy with giving up the window.
+      if (e.window == m_content && e.parent != m_window) {
+        adopt_content();
+      }
+      break;
     }
-    const auto &reparent =
-        reinterpret_cast<const xcb_reparent_notify_event_t &>(event);
-    // The window manager may still have been busy with giving up the window.
-    if (reparent.window == m_content && reparent.parent != m_window) {
-      adopt_content();
+    case XCB_CLIENT_MESSAGE: {
+      const auto &e =
+          reinterpret_cast<const xcb_client_message_event_t &>(event);
+      if (e.window == m_content && e.type == m_x11.atom("_NET_WM_STATE")) {
+        on_state_request(e.data.data32);
+      }
+      break;
+    }
+    default:
+      break;
     }
   }
 
@@ -545,12 +618,51 @@ private:
     m_x11.flush();
   }
 
+  // The browser sends this to the window manager, which doesn't know the window.
+  void on_state_request(const std::uint32_t *data) {
+    auto fullscreen = m_x11.atom("_NET_WM_STATE_FULLSCREEN");
+    if (data[1] != fullscreen && data[2] != fullscreen) {
+      return;
+    }
+    constexpr const std::uint32_t toggle = 2;
+    auto value = data[0] == toggle ? !m_is_fullscreen : data[0] != 0;
+    if (m_on_fullscreen) {
+      m_on_fullscreen(value);
+    }
+    set_fullscreen(value);
+  }
+
+  // Same as what a window manager sends when it doesn't change the size.
+  void send_geometry() {
+    auto position = x11_connection::make_reply(xcb_translate_coordinates_reply(
+        m_x11.get(),
+        xcb_translate_coordinates(m_x11.get(), m_window, m_x11.root(), 0, 0),
+        nullptr));
+    if (!position) {
+      return;
+    }
+    xcb_configure_notify_event_t event{};
+    event.response_type = XCB_CONFIGURE_NOTIFY;
+    event.event = m_content;
+    event.window = m_content;
+    event.x = position->dst_x;
+    event.y = position->dst_y;
+    event.width = static_cast<std::uint16_t>(std::max(m_bounds.width, 1));
+    event.height = static_cast<std::uint16_t>(std::max(m_bounds.height, 1));
+    xcb_send_event(m_x11.get(), 0, m_content, XCB_EVENT_MASK_STRUCTURE_NOTIFY,
+                   reinterpret_cast<const char *>(&event));
+  }
+
   // Browsers don't notice that they are inside of a window that isn't visible.
   // Normally the window manager would tell them, but that's our role here.
   void update_browser_state() const {
     std::vector<std::uint32_t> state;
-    if (m_is_main_window_hidden || !m_is_visible) {
+    if (!m_is_drawing_while_hidden &&
+        (m_is_main_window_hidden || !m_is_visible)) {
       state.push_back(m_x11.atom("_NET_WM_STATE_HIDDEN"));
+    }
+    if (m_is_fullscreen) {
+      state.push_back(m_x11.atom("_NET_WM_STATE_FULLSCREEN"));
     }
     xcb_change_property(m_x11.get(), XCB_PROP_MODE_REPLACE, m_content,
                         m_x11.atom("_NET_WM_STATE"), XCB_ATOM_ATOM, 32,
@@ -569,8 +681,8 @@ private:
     }
     combine_shape(XCB_SHAPE_SO_SET, kind, full);
     std::vector<xcb_rectangle_t> removed;
-    for (const auto &cutout : m_cutouts) {
-      add_rounded_rectangle(cutout, removed);
+    for (const auto &item : m_cutouts) {
+      add_cutout(item, removed);
     }
     combine_shape(XCB_SHAPE_SO_SUBTRACT, kind, removed);
   }
@@ -589,18 +701,23 @@ private:
             static_cast<std::uint16_t>(std::max(height, 0))};
   }
 
-  static void add_rounded_rectangle(const rectangle &r,
-                                    std::vector<xcb_rectangle_t> &result) {
+  static void add_cutout(const cutout &c,
+                         std::vector<xcb_rectangle_t> &result) {
+    const auto &r = c.area;
     auto radius =
-        std::max(std::min(r.radius, std::min(r.width, r.height) / 2), 0);
+        std::max(std::min(c.corner_radius, std::min(r.width, r.height) / 2), 0);
     for (int row = 0; row < radius; ++row) {
       auto distance = radius - row - 0.5;
       auto inset = static_cast<int>(std::lround(
           radius - std::sqrt(radius * radius - distance * distance)));
-      auto width = r.width - 2 * inset;
-      result.push_back(make_rectangle(r.x + inset, r.y + row, width, 1));
-      result.push_back(
-          make_rectangle(r.x + inset, r.y + r.height - 1 - row, width, 1));
+      auto add_row = [&](int y, int left_corner, int right_corner) {
+        auto left = c.square_corners & left_corner ? 0 : inset;
+        auto right = c.square_corners & right_corner ? 0 : inset;
+        result.push_back(
+            make_rectangle(r.x + left, y, r.width - left - right, 1));
+      };
+      add_row(r.y + row, 1, 2);
+      add_row(r.y + r.height - 1 - row, 8, 4);
     }
     result.push_back(
         make_rectangle(r.x, r.y + radius, r.width, r.height - 2 * radius));
@@ -611,10 +728,13 @@ private:
   xcb_window_t m_content;
   rectangle m_bounds{};
   int m_page_top{};
-  std::vector<rectangle> m_cutouts;
+  std::vector<cutout> m_cutouts;
   bool m_is_visible{true};
   bool m_is_main_window_hidden{};
+  bool m_is_drawing_while_hidden{};
+  bool m_is_fullscreen{};
   bool m_is_input_enabled{true};
+  std::function<void(bool)> m_on_fullscreen;
 };
 
 /// Lets users drop files and other things into browser windows.
@@ -802,6 +922,8 @@ public:
   void set_page(xcb_window_t content) {
     m_page.reset(new x11_container{m_x11, m_window, content});
     m_page->set_main_window_hidden(is_hidden());
+    m_page->set_fullscreen_handler(
+        [this](bool fullscreen) { set_fullscreen(fullscreen); });
     m_focused = m_page.get();
     if (m_is_frameless) {
       m_drag_window = create_input_window(content, XCB_CURSOR_NONE,
@@ -1005,6 +1127,9 @@ public:
         update_hidden();
         if (has_changed) {
           layout();
+          if (!m_is_fullscreen && m_page && m_page->is_fullscreen()) {
+            m_page->set_fullscreen(false);
+          }
           m_handlers.on_state_changed();
         }
       }
@@ -1168,7 +1293,7 @@ private:
 
   void layout() {
     if (m_page) {
-      m_page->set_bounds({0, 0, m_width, m_height, 0});
+      m_page->set_bounds({0, 0, m_width, m_height});
     }
     if (m_is_frameless) {
       layout_edges();
@@ -1187,14 +1312,14 @@ private:
     auto h = m_height;
     auto t = static_cast<int>(std::lround(5 * m_scale));  // Thickness
     auto c = static_cast<int>(std::lround(12 * m_scale)); // Corner
-    const std::array<rectangle, edge_count> areas{{{0, 0, c, c, 0},
-                                                   {c, 0, w - 2 * c, t, 0},
-                                                   {w - c, 0, c, c, 0},
-                                                   {w - t, c, t, h - 2 * c, 0},
-                                                   {w - c, h - c, c, c, 0},
-                                                   {c, h - t, w - 2 * c, t, 0},
-                                                   {0, h - c, c, c, 0},
-                                                   {0, c, t, h - 2 * c, 0}}};
+    const std::array<rectangle, edge_count> areas{{{0, 0, c, c},
+                                                   {c, 0, w - 2 * c, t},
+                                                   {w - c, 0, c, c},
+                                                   {w - t, c, t, h - 2 * c},
+                                                   {w - c, h - c, c, c},
+                                                   {c, h - t, w - 2 * c, t},
+                                                   {0, h - c, c, c},
+                                                   {0, c, t, h - 2 * c}}};
     for (size_t i = 0; i < areas.size(); ++i) {
       const auto &area = areas.at(i);
       m_x11.move_resize(m_edges.at(i), area.x, area.y, area.width, area.height);
