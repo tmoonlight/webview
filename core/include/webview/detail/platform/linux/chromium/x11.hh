@@ -355,9 +355,9 @@ public:
   /// Must be called when the window was taken or isn't needed anymore.
   void remove(const std::string &text) { m_windows.erase(text); }
 
-  /// Must be called for our own window. There is only one set of events that we
-  /// can receive from a window, and it's used by @ref x11_main_window.
-  void ignore(xcb_window_t window) { m_ignored = window; }
+  /// Must be called for our own windows. There is only one set of events that
+  /// we can receive from a window, and it's used by @ref x11_main_window.
+  void ignore(xcb_window_t window) { m_ignored.insert(window); }
 
   /// Keeps windows hidden that are opened by the page in a window that was found
   /// with the text. Those have the same WM_CLASS.
@@ -373,7 +373,7 @@ public:
       const auto &e =
           reinterpret_cast<const xcb_create_notify_event_t &>(event);
       if (e.parent == m_x11.root() && !e.override_redirect &&
-          e.window != m_ignored) {
+          !m_ignored.count(e.window)) {
         // WM_CLASS isn't necessarily set yet.
         select(e.window, XCB_EVENT_MASK_PROPERTY_CHANGE);
         check(e.window);
@@ -383,8 +383,9 @@ public:
     case XCB_PROPERTY_NOTIFY: {
       const auto &e =
           reinterpret_cast<const xcb_property_notify_event_t &>(event);
-      if (e.window != m_ignored && (e.atom == XCB_ATOM_WM_CLASS ||
-                                    e.atom == m_x11.atom("WM_WINDOW_ROLE"))) {
+      if (!m_ignored.count(e.window) &&
+          (e.atom == XCB_ATOM_WM_CLASS ||
+           e.atom == m_x11.atom("WM_WINDOW_ROLE"))) {
         check(e.window);
       }
       break;
@@ -444,7 +445,7 @@ private:
   // Windows stay in here, invisibly, until they are put into a container.
   xcb_window_t m_holder{};
   std::map<std::string, xcb_window_t> m_windows;
-  xcb_window_t m_ignored{};
+  std::set<xcb_window_t> m_ignored;
   std::string m_app_name;
   std::set<std::string> m_openers;
   bool m_is_hiding_browser_windows{};
@@ -495,7 +496,7 @@ private:
       std::chrono::steady_clock::now() + patience()};
 };
 
-/// Shows a browser window inside of the main window.
+/// Shows a browser window inside of a top-level window.
 class x11_container {
 public:
   x11_container(x11_connection &x11, xcb_window_t parent, xcb_window_t content)
@@ -528,6 +529,11 @@ public:
 
   xcb_window_t window() const { return m_window; }
   xcb_window_t content() const { return m_content; }
+
+  /// Moves the container into another top-level window.
+  void set_parent(xcb_window_t parent) const {
+    xcb_reparent_window(m_x11.get(), m_window, parent, 0, 0);
+  }
 
   /// Sets the position relative to the page in the main window.
   void set_bounds(const rectangle &bounds) {
@@ -918,12 +924,16 @@ public:
   /// Creates a new window, or uses an existing one if @p window isn't zero. The
   /// owner of an existing window has to set all of its properties, and has to
   /// pass messages on to @ref handle_client_message.
+  ///
+  /// @param page_accepts_drops Whether files etc. can be dropped onto the page.
+  /// It's always possible in the case of views.
   x11_main_window(x11_connection &x11, xcb_window_t window,
                   const std::string &app_name, bool frameless,
-                  handlers callbacks)
+                  bool page_accepts_drops, handlers callbacks)
       : m_x11(x11),
         m_window(window),
         m_is_frameless(frameless),
+        m_page_accepts_drops(page_accepts_drops),
         m_handlers(std::move(callbacks)) {
     if (window) {
       attach();
@@ -1055,7 +1065,12 @@ public:
   void hide() const { m_x11.withdraw(m_window); }
 
   /// Sets the position of the page in the window.
-  void set_page_top(int top) { m_page_top = top; }
+  void set_page_top(int top) {
+    m_page_top = top;
+    for (auto *view : m_views) {
+      view->set_page_top(top);
+    }
+  }
   int page_top() const { return m_page_top; }
 
   /// Sets the area where the window can be moved, relative to the page.
@@ -1084,6 +1099,7 @@ public:
 
   void add_view(x11_container *view) {
     m_views.push_back(view);
+    view->set_page_top(m_page_top);
     view->set_main_window_hidden(is_hidden());
     if (m_is_frameless) {
       raise_edges();
@@ -1092,11 +1108,17 @@ public:
   }
 
   void remove_view(x11_container *view) {
-    m_views.erase(std::remove(m_views.begin(), m_views.end(), view),
-                  m_views.end());
-    if (m_focused == view) {
+    if (forget_view(view)) {
       set_focus(m_page.get());
     }
+  }
+
+  /// Moves a view from another window into this one.
+  void adopt_view(x11_container *view, x11_main_window &previous) {
+    // The other window may not be the active one so it must not take focus.
+    previous.forget_view(view);
+    view->set_parent(m_window);
+    add_view(view);
   }
 
   void focus_page() { set_focus(m_page.get()); }
@@ -1415,6 +1437,17 @@ private:
     return changed;
   }
 
+  /// Returns whether the view had focus. The page has it after that.
+  bool forget_view(x11_container *view) {
+    m_views.erase(std::remove(m_views.begin(), m_views.end(), view),
+                  m_views.end());
+    if (m_focused != view) {
+      return false;
+    }
+    m_focused = m_page.get();
+    return true;
+  }
+
   bool is_hidden() const { return !m_is_mapped || m_is_minimized; }
 
   void update_hidden() {
@@ -1457,7 +1490,8 @@ private:
         return view->content();
       }
     }
-    return m_page->content();
+    return m_page_accepts_drops ? m_page->content()
+                                : static_cast<xcb_window_t>(XCB_WINDOW_NONE);
   }
 
   void on_press(const xcb_button_press_event_t &event) {
@@ -1542,6 +1576,7 @@ private:
   xcb_window_t m_window;
   bool m_is_owner{};
   bool m_is_frameless;
+  bool m_page_accepts_drops;
   handlers m_handlers;
   std::unique_ptr<x11_drop_relay> m_drop_relay;
   int m_width{640};

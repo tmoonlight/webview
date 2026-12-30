@@ -556,7 +556,7 @@ static void test_views(const std::string &directory) {
           REQUIRE(view != nullptr);
           views.push_back(view);
           view->set_bounds(10, 20, 300, 200);
-          view->set_cutouts({{0, 0, 50, 50, 8}});
+          view->set_cutouts({{{0, 0, 50, 50}, 8, 0}});
           view->set_event_handler(
               [&](const std::string &method, const std::string & /*params*/) {
                 if (method == "Page.loadEventFired" && ++loaded_count == 2) {
@@ -568,6 +568,94 @@ static void test_views(const std::string &directory) {
   }
   w.run();
   REQUIRE(other_name == "undefined");
+}
+
+static void test_windows(const std::string &directory) {
+  setenv("WEBVIEW_CHROMIUM_USER_DATA_DIR", (directory + "/data").c_str(), 1);
+  // Data URLs can't be used because their pages have nothing in common.
+  std::ofstream{directory + "/main.html"} << "<script>\n\
+    const channel = new BroadcastChannel('test');\n\
+    channel.onmessage = () => channel.postMessage('shared');\n\
+    ready();\n\
+  </script>";
+  std::ofstream{directory + "/other.html"} << "<script>\n\
+    const channel = new BroadcastChannel('test');\n\
+    channel.onmessage = event => {\n\
+      __webview__.postMessage([event.data, first, typeof ready,\n\
+        Math.round(innerWidth * devicePixelRatio)].join());\n\
+    };\n\
+    setInterval(() => channel.postMessage(''), 50);\n\
+  </script>";
+
+  webview::detail::chromium_options options;
+  options.frameless = true;
+  webview::webview w(false, nullptr, options);
+  std::shared_ptr<webview::detail::chromium_window> window;
+  chromium_view_ptr view;
+  bool is_done{};
+  int close_count{};
+  // There is one container for the page and one for each view. The server may
+  // not have processed the requests of the other connection yet.
+  auto has_view = [&] {
+    webview::detail::chromium::x11_connection x11;
+    REQUIRE(x11.open());
+    for (int i = 0; i < 500; ++i) {
+      auto tree = x11.make_reply(xcb_query_tree_reply(
+          x11.get(), xcb_query_tree(x11.get(), window->x11_window()), nullptr));
+      if (tree && xcb_query_tree_children_length(tree.get()) == 2) {
+        return true;
+      }
+      g_usleep(10000);
+    }
+    return false;
+  };
+  w.bind("ready", [&](const std::string & /*req*/) -> std::string {
+    webview::detail::chromium_window_options window_options;
+    window_options.url = "file://" + directory + "/other.html";
+    window_options.scripts = {"window.first = 'first'"};
+    auto created = w.create_window(
+        window_options,
+        [&](const std::shared_ptr<webview::detail::chromium_window> &result) {
+          REQUIRE(result != nullptr);
+          window = result;
+          window->set_size(500, 300);
+          window->show();
+          window->set_message_handler([&](const std::string &message) {
+            if (message != "shared,first,undefined,500" || is_done) {
+              return;
+            }
+            is_done = true;
+            w.create_view({}, [&](const chromium_view_ptr &created_view) {
+              REQUIRE(created_view != nullptr);
+              view = created_view;
+              view->set_bounds(10, 20, 100, 50);
+              REQUIRE(window->adopt_view(*view).ok());
+              REQUIRE(has_view());
+              window->close();
+            });
+          });
+          window->set_closed_handler([&] {
+            ++close_count;
+            REQUIRE(window->is_closed());
+            ASSERT_WEBVIEW_FAILED(window->show().error().code());
+            // The view is still usable.
+            REQUIRE(view->set_visible(true).ok());
+            w.terminate();
+          });
+        });
+    REQUIRE(created.ok());
+    return "";
+  });
+  w.navigate("file://" + directory + "/main.html");
+  w.run();
+  REQUIRE(close_count == 1);
+}
+
+TEST_CASE("Other windows share data and can show views") {
+  std::string directory{"/tmp/webview_test_XXXXXX"};
+  REQUIRE(mkdtemp(&directory[0]) != nullptr);
+  test_windows(directory);
+  REQUIRE(std::system(("rm -r " + directory).c_str()) == 0);
 }
 
 TEST_CASE("Views have their own size and storage") {

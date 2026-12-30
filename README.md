@@ -394,6 +394,7 @@ webview::webview w(false, nullptr, options);
 
 * **Windows without a title bar.** The page draws its own, and says where the window can be moved with `app-region: drag` and `app-region: no-drag` in CSS. Also add `-webkit-app-region` for old browsers. If CSS isn't flexible enough, assign a function to `window.__webview__.getDragArea` that takes a mouse event and returns a rectangle or `null`.
 * **Browser views inside of the window** (`create_view()`), each with separate cookies and storage if you want. The page of the main window can show menus and dialogs on top of a view (`set_cutouts()`).
+* **More windows** (`create_window()`). Each one is a top-level window with its own page. The page shares cookies and storage with that of the main window but runs in a separate process. Scripts in `chromium_window_options` run before the page and can send messages with `window.__webview__.postMessage(text)`. Use `adopt_view()` to move a browser view from one window into another.
 * **Closing and hiding.** `set_close_handler()` can keep the application running when the user closes the window, and `hide()`/`show()` make it possible to use a tray icon.
 * **Existing windows.** `get_window` in `chromium_options` puts the browser into a window of a UI toolkit such as GTK. `handle_client_message()` must then be called for messages that the window receives.
 * **File paths.** `window.__webview__.getFilePaths(files)` returns a promise with the paths of files that the user has dropped or selected.

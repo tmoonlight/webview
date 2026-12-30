@@ -294,12 +294,12 @@ TEST_CASE("Existing browser preferences aren't changed") {
     std::ifstream file{path};
     return std::string{std::istreambuf_iterator<char>{file}, {}};
   };
-  REQUIRE(create_preferences(root + "/data"));
+  REQUIRE(create_preferences(root + "/data", "Default"));
   REQUIRE(webview::detail::json_parse(
               webview::detail::json_parse(read(), "translate", 0), "enabled",
               0) == "false");
   std::ofstream{path} << "{}";
-  REQUIRE(create_preferences(root + "/data"));
+  REQUIRE(create_preferences(root + "/data", "Default"));
   REQUIRE(read() == "{}");
   REQUIRE(std::system(("rm -r " + root).c_str()) == 0);
 }

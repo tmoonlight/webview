@@ -47,6 +47,7 @@ namespace webview {
 namespace detail {
 
 class chromium_engine;
+class chromium_window;
 
 struct chromium_view_options {
   /// Page to show initially.
@@ -59,10 +60,10 @@ struct chromium_view_options {
   bool disable_browser_shortcuts{};
 };
 
-/// A browser view inside of the main window. See
-/// @ref chromium_engine::create_view.
+/// A browser view inside of a top-level window, initially the main window. See
+/// @ref chromium_engine::create_view and @ref chromium_window::adopt_view.
 ///
-/// It's a separate native window so it always covers the page of the main
+/// It's a separate native window so it always covers the page of the top-level
 /// window, except where there are cutouts. Everything must be called from the
 /// main/GUI thread. All coordinates are in device pixels.
 class chromium_view : public std::enable_shared_from_this<chromium_view> {
@@ -179,6 +180,7 @@ public:
 
 private:
   friend class chromium_engine;
+  friend class chromium_window;
 
   template <typename F> noresult with_container(F fn) {
     if (!m_container) {
